@@ -1,0 +1,29 @@
+name: issue-sync
+
+# Sync GitHub issues of podstat with the work record (TODO/issues.md and
+# TODO/github.txt) through the shared workflow of PodUtils/podcrates at v0.86.0.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print each change and change nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  issues:
+    permissions:
+      contents: read
+      issues: write
+    uses: PodUtils/podcrates/.github/workflows/issue-sync.yml@22d1a7557c982b8eb5bef5b8c0e030f5ac54f6ef # v0.86.0
+    with:
+      podcrates_ref: v0.86.0
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}

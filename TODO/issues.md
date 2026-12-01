@@ -1,0 +1,10 @@
+# Issues
+
+Each GitHub issue of `PodUtils/podstat`, with its kind and entries.
+`TODO/github.txt` lists the numbers. `TODO/RULES.md`, section 4, gives
+the rules.
+
+| Issue | Kind | Subject | State | Entries |
+| --- | --- | --- | --- | --- |
+| #1 | report | airhand 11: dual-clock heartbeat silence and progress stall model | open | T-002 |
+| #2 | tracker | cfb asks: A-X-09 outside prober and heartbeat (from podcrates#35) | open | T-002, T-003 |
