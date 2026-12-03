@@ -6,7 +6,7 @@ use pod_proxy::http::read_request;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -109,6 +109,7 @@ impl Drop for FakeHttpTarget {
 pub(crate) struct FakeGitHubServer {
     pub addr: SocketAddr,
     requests: Arc<Mutex<Vec<RecordedHttpRequest>>>,
+    fail_close: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -117,11 +118,14 @@ impl FakeGitHubServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake github");
         let addr = listener.local_addr().expect("fake github addr");
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let fail_close = Arc::new(AtomicBool::new(false));
         let next_issue = Arc::new(Mutex::new(1_u64));
         let reqs = requests.clone();
+        let fail_flag = fail_close.clone();
         let task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let reqs = reqs.clone();
+                let fail_flag = fail_flag.clone();
                 let next_issue = next_issue.clone();
                 tokio::spawn(async move {
                     let Ok(rec) = read_http_full(&mut stream).await else {
@@ -135,7 +139,11 @@ impl FakeGitHubServer {
                     } else if rec.method == "POST" && rec.path.ends_with("/comments") {
                         (201, "{\"id\":1}".to_string())
                     } else if rec.method == "PATCH" {
-                        (200, "{\"state\":\"closed\"}".to_string())
+                        if fail_flag.load(Ordering::Relaxed) {
+                            (500, "{\"message\":\"close failed\"}".to_string())
+                        } else {
+                            (200, "{\"state\":\"closed\"}".to_string())
+                        }
                     } else {
                         (404, "{\"message\":\"not found\"}".to_string())
                     };
@@ -144,11 +152,15 @@ impl FakeGitHubServer {
                 });
             }
         });
-        Self { addr, requests, task }
+        Self { addr, requests, fail_close, task }
     }
 
     pub fn api_base(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    pub fn set_fail_close(&self, fail: bool) {
+        self.fail_close.store(fail, Ordering::Relaxed);
     }
 
     pub fn recorded(&self) -> Vec<RecordedHttpRequest> {
@@ -334,6 +346,7 @@ async fn write_http_response(
         200 => "OK",
         201 => "Created",
         404 => "Not Found",
+        500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Status",
     };

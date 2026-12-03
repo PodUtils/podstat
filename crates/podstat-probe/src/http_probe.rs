@@ -83,8 +83,12 @@ impl HttpClient {
         let work = self.client.send(req);
         match tokio::time::timeout(timeout, work).await {
             Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(failure)) => Err(failure.chain()),
-            Err(_) => Err(format!("{method} {url}: timed out after {} ms", timeout.as_millis())),
+            Ok(Err(failure)) => {
+                let raw = failure.chain();
+                let safe = redact_url(url);
+                Err(if safe == url { raw } else { raw.replace(url, &safe) })
+            }
+            Err(_) => Err(format!("{method} {}: timed out after {} ms", redact_url(url), timeout.as_millis())),
         }
     }
 
@@ -167,6 +171,28 @@ pub async fn probe_https_target(
             }
         }
     }
+}
+
+/// Strips `userinfo@`, `?query`, and `#fragment` from a URL for safe error messages.
+pub fn redact_url(url: &str) -> String {
+    let without_qf = match url.find(['?', '#']) {
+        Some(idx) => &url[..idx],
+        None => url,
+    };
+    let Some(scheme_end) = without_qf.find("://") else {
+        return without_qf.to_string();
+    };
+    let prefix = &without_qf[..scheme_end + 3];
+    let rest = &without_qf[scheme_end + 3..];
+    let (authority, path) = match rest.find('/') {
+        Some(slash) => (&rest[..slash], &rest[slash..]),
+        None => (rest, ""),
+    };
+    let clean_authority = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    format!("{prefix}{clean_authority}{path}")
 }
 
 fn validate_response(status: u16, body: &str, target: &HttpsTargetConfig) -> Option<String> {

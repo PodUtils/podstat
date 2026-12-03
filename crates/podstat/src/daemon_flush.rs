@@ -3,13 +3,47 @@
 
 use crate::export::render_openmetrics;
 use crate::paths::atomic_write;
-use podstat_core::{CounterDeltaTracker, DdSketch, NetRawCounters, SmallRing};
+use podstat_core::{CounterDeltaTracker, DdSketch, NetRawCounters, SmallRing, TelemetrySink};
+use podstat_schema::SCHEMA_HEARTBEAT_V1;
+use podstat_schema::prober::HeartbeatV1;
 use podstat_schema::telemetry::TelemetryFrame;
 use podstat_store::{MetricBucketUpdate, NetBucketUpdate, RetentionPolicy, RollupPeriod, Store};
-use std::collections::BTreeMap;
-use std::path::Path;
+use podstat_sysinfo::compact_node_health;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
-/// Per-interface byte and packet accumulator within an active 5-minute bucket.
+/// Built-in sink that writes unified `HeartbeatV1` JSON atomically on each emitted tick.
+pub struct HeartbeatSink {
+    pub node_id: String,
+    pub out_path: PathBuf,
+    pub progress_file: Option<PathBuf>,
+}
+
+impl TelemetrySink for HeartbeatSink {
+    fn name(&self) -> &'static str {
+        "heartbeat_file"
+    }
+
+    fn emit(&mut self, frame: &TelemetryFrame) -> Result<(), String> {
+        let progress = self
+            .progress_file
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str::<BTreeMap<String, u64>>(&s).ok());
+        let hb = HeartbeatV1 {
+            schema: SCHEMA_HEARTBEAT_V1.to_string(),
+            node: self.node_id.clone(),
+            seq: frame.seq,
+            sent_at_s: frame.ts_ms.div_euclid(1_000),
+            progress,
+            health: Some(compact_node_health(frame)),
+        };
+        let body = serde_json::to_vec_pretty(&hb).map_err(|e| format!("serialize heartbeat failed: {e}"))?;
+        atomic_write(&self.out_path, &body)
+    }
+}
+
+/// Per-interface byte, packet, and rate accumulator within an active 5-minute bucket.
 #[derive(Debug, Default)]
 pub struct NetAccum {
     pub rx_bytes: u64,
@@ -18,8 +52,8 @@ pub struct NetAccum {
     pub tx_packets: u64,
     pub rx_drops: u64,
     pub tx_drops: u64,
-    pub rx_max_bps: u64,
-    pub tx_max_bps: u64,
+    pub rx_bps_ring: SmallRing,
+    pub tx_bps_ring: SmallRing,
 }
 
 /// Counts of rows flushed during one rollup write cycle.
@@ -58,8 +92,12 @@ pub fn accumulate_net(
             acc.tx_packets = acc.tx_packets.saturating_add(delta.tx_packets);
             acc.rx_drops = acc.rx_drops.saturating_add(delta.rx_drops);
             acc.tx_drops = acc.tx_drops.saturating_add(delta.tx_drops);
-            acc.rx_max_bps = acc.rx_max_bps.max(delta.rx_bps.max(0.0).round() as u64);
-            acc.tx_max_bps = acc.tx_max_bps.max(delta.tx_bps.max(0.0).round() as u64);
+            if delta.rx_bps.is_finite() && delta.rx_bps >= 0.0 {
+                acc.rx_bps_ring.push(delta.rx_bps);
+            }
+            if delta.tx_bps.is_finite() && delta.tx_bps >= 0.0 {
+                acc.tx_bps_ring.push(delta.tx_bps);
+            }
         }
     }
 }
@@ -114,17 +152,23 @@ pub fn flush_rollups(
     if !net_accums.is_empty() {
         let updates: Vec<NetBucketUpdate> = net_accums
             .iter()
-            .map(|(iface, acc)| NetBucketUpdate {
-                iface: iface.clone(),
-                ts_s: bucket_ts,
-                rx_bytes: acc.rx_bytes,
-                tx_bytes: acc.tx_bytes,
-                rx_packets: acc.rx_packets,
-                tx_packets: acc.tx_packets,
-                rx_drops: acc.rx_drops,
-                tx_drops: acc.tx_drops,
-                rx_bps: acc.rx_max_bps,
-                tx_bps: acc.tx_max_bps,
+            .map(|(iface, acc)| {
+                let rx_s = acc.rx_bps_ring.summary();
+                let tx_s = acc.tx_bps_ring.summary();
+                NetBucketUpdate {
+                    iface: iface.clone(),
+                    ts_s: bucket_ts,
+                    rx_bytes: acc.rx_bytes,
+                    tx_bytes: acc.tx_bytes,
+                    rx_packets: acc.rx_packets,
+                    tx_packets: acc.tx_packets,
+                    rx_drops: acc.rx_drops,
+                    tx_drops: acc.tx_drops,
+                    rx_p95_bps: f64_to_u64(rx_s.p95),
+                    tx_p95_bps: f64_to_u64(tx_s.p95),
+                    rx_max_bps: f64_to_u64(rx_s.max),
+                    tx_max_bps: f64_to_u64(tx_s.max),
+                }
             })
             .collect();
         counts.net_rows = updates.len();
@@ -139,12 +183,13 @@ pub fn flush_rollups(
             continue;
         }
         let summary = ring.summary();
+        let sum = ring.sum();
         let sketch = ring.to_ddsketch();
         five_min_updates.push(MetricBucketUpdate {
             series: series.clone(),
             ts_s: bucket_ts,
             count: summary.count,
-            sum: sketch.sum,
+            sum,
             min: summary.min,
             p50: summary.p50,
             p95: summary.p95,
@@ -155,6 +200,7 @@ pub fn flush_rollups(
         higher_sketches.push((series.clone(), sketch));
         ring.reset();
     }
+    prune_vanished_disk_rings(metric_rings, latest_frame);
 
     counts.metric_series = five_min_updates.len();
     if !five_min_updates.is_empty() {
@@ -211,4 +257,29 @@ pub fn checkpoint_store(store: &mut Store) -> Result<(), String> {
     store.prune(&RetentionPolicy::default()).map_err(|e| format!("prune store: {e}"))?;
     store.checkpoint_and_vacuum().map_err(|e| format!("checkpoint store: {e}"))?;
     Ok(())
+}
+
+fn f64_to_u64(v: f64) -> u64 {
+    if v.is_finite() && v > 0.0 { v.round().clamp(0.0, u64::MAX as f64) as u64 } else { 0 }
+}
+
+fn prune_vanished_disk_rings(metric_rings: &mut BTreeMap<String, SmallRing>, latest_frame: Option<&TelemetryFrame>) {
+    match latest_frame {
+        Some(frame) => {
+            let active_disks: HashSet<&str> = frame.disks.iter().map(|d| d.name.as_str()).collect();
+            metric_rings.retain(|series, ring| {
+                if !ring.is_empty() {
+                    return true;
+                }
+                let Some(rest) = series.strip_prefix("disk.") else {
+                    return true;
+                };
+                let dev = rest.rsplit_once('.').map_or(rest, |(d, _)| d);
+                active_disks.contains(dev)
+            });
+        }
+        None => {
+            metric_rings.retain(|series, ring| !series.starts_with("disk.") || !ring.is_empty());
+        }
+    }
 }

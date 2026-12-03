@@ -2,9 +2,11 @@
 
 ## Current state
 
-`podstat` is transitioning from skeleton to full implementation (`T-001`
-to `T-007`). `PodUtils/podcrates` is pinned at `v0.87.0`
-(`59a87c93e40e61e7764b585f416639f4a27ff490`), and `COORD-161`
+`podstat` `v0.1.0-beta.1` is complete across all 8 workspace crates
+(`podstat-schema`, `podstat-core`, `podstat-sysinfo`, `podstat-bench`,
+`podstat-store`, `podstat-probe`, `podstat`, `podstat-todo`). All entries
+(`T-001` to `T-007`) are `done`, `PodUtils/podcrates` is pinned at
+`v0.87.0` (`59a87c93e40e61e7764b585f416639f4a27ff490`), and `COORD-161`
 (`scripts/test-machine.sh` and `scripts/test-machine-test.sh`) is adopted
 at `5def3ef529ddb969b051db96fba1a9540f7fba79`.
 
@@ -12,9 +14,6 @@ at `5def3ef529ddb969b051db96fba1a9540f7fba79`.
 
 | Issue | Kind | Subject | Entries |
 | --- | --- | --- | --- |
-| #1 | report | airhand 11: dual-clock heartbeat silence and progress stall model | `T-002` |
-| #2 | tracker | cfb asks: A-X-09 outside prober and heartbeat (from `PodUtils/podcrates#35`) | `T-002`, `T-003` |
-| #3 | report | low-footprint host telemetry daemon and vnstat replacement | `T-004`, `T-005`, `T-006`, `T-007` |
 | #4 | coord | COORD-001: adopt v0.87.0, COORD-161, and note podstat-sysinfo (to podcrates) | |
 
 ## First steps for a new session
@@ -27,7 +26,7 @@ at `5def3ef529ddb969b051db96fba1a9540f7fba79`.
    `. ./scripts/cloud-env.sh`.
 3. Read `.work/watch.log` and `.work/runs.log` for incoming COORD
    messages or CI runs.
-4. Follow the work order in `TODO/PROGRESS.md`, starting with `T-001`.
+4. Check `PodUtils/podstat#4` (`COORD-001`) for any `podcrates` response.
 
 ## Upstream crates in PodUtils/podcrates (v0.87.0)
 
@@ -41,4 +40,4 @@ Pin all shared `pod-*` dependencies by git tag (`v0.87.0` or newer) from
 
 ## Open blockers and questions
 
-None. All entries (`T-001` to `T-007`) are ready for execution.
+None.

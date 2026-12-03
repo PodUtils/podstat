@@ -12,9 +12,87 @@ use podstat_schema::SCHEMA_PROBE_V1;
 use podstat_schema::prober::{
     AlertSeverity, AlertTransition, DualClockVerdict, HeartbeatV1, NodeEvalReport, ProbeReportV1, TargetProbeResult,
 };
-use std::path::Path;
-use std::time::Duration;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
+
+const MAX_CONCURRENT_PROBES: usize = 16;
+const STALE_LOCK_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// Sibling lockfile guard preventing concurrent probe cycles on the same state file.
+pub(crate) struct StateFileLock {
+    path: PathBuf,
+}
+
+impl StateFileLock {
+    /// Acquires `<state_path>.lock`, removing a lock older than five minutes.
+    pub(crate) fn acquire(state_path: &Path) -> Result<Self, String> {
+        Self::acquire_with_max_age(state_path, STALE_LOCK_AGE)
+    }
+
+    pub(crate) fn acquire_with_max_age(state_path: &Path, max_age: Duration) -> Result<Self, String> {
+        let lock_path = lock_path_for(state_path);
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create state lock dir {}: {e}", parent.display()))?;
+        }
+
+        for attempt in 0..2 {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&lock_path) {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "pid={}", std::process::id());
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if attempt == 0 && is_stale_lock(&lock_path, max_age) {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    return Err(format!("probe state lock {} is already held by another run", lock_path.display()));
+                }
+                Err(e) => {
+                    return Err(format!("create state lock {}: {e}", lock_path.display()));
+                }
+            }
+        }
+
+        Err(format!("probe state lock {} is already held by another run", lock_path.display()))
+    }
+}
+
+impl Drop for StateFileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub(crate) fn lock_path_for(state_path: &Path) -> PathBuf {
+    let mut os = state_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn is_stale_lock(lock_path: &Path, max_age: Duration) -> bool {
+    let Ok(meta) = std::fs::metadata(lock_path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now().duration_since(modified).is_ok_and(|age| age > max_age)
+}
 
 /// Runs one full probe cycle using environment proxy and environment secrets.
 pub async fn run_probe_cycle(cfg: &ProbeConfig, state_path: &Path, now_s: i64) -> Result<ProbeReportV1, String> {
@@ -33,16 +111,11 @@ pub async fn run_probe_cycle_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    let _state_lock = StateFileLock::acquire(state_path)?;
     let mut state = ProbeStateFile::load_or_new(state_path, &cfg.vantage)?;
     let default_timeout = Duration::from_millis(cfg.timeout_ms.max(1));
 
-    let mut probes = Vec::with_capacity(cfg.https_targets.len() + cfg.podssh_targets.len());
-    for target in &cfg.https_targets {
-        probes.push(probe_https_target(http, target, &cfg.vantage, cfg.timeout_ms, now_s).await);
-    }
-    for target in &cfg.podssh_targets {
-        probes.push(probe_podssh_target(target, &cfg.vantage, cfg.timeout_ms, now_s).await);
-    }
+    let probes = run_target_probes_concurrently(cfg, http, now_s).await?;
 
     let mut heartbeats = Vec::with_capacity(cfg.heartbeats.len());
     for hb_cfg in &cfg.heartbeats {
@@ -102,14 +175,16 @@ where
         record_heartbeat_alerts(&mut engine, eval, now_s, &heartbeat_policy, &mut transitions);
     }
 
+    let mut sink_errors: Vec<String> = Vec::new();
     for tr in &mut transitions {
-        let (new_ext_ref, _sink_errors) = deliver_transition_detailed(tr, &cfg.sinks, http, env_get).await;
+        let outcome = deliver_transition_detailed(tr, &cfg.sinks, http, env_get).await;
+        sink_errors.extend(outcome.errors);
         if tr.opened {
-            if let Some(ext_ref) = new_ext_ref {
+            if let Some(ext_ref) = outcome.external_ref {
                 engine.set_external_ref(&tr.key, Some(ext_ref.clone()));
                 tr.external_ref = Some(ext_ref);
             }
-        } else {
+        } else if outcome.github_close_ok {
             engine.set_external_ref(&tr.key, None);
         }
     }
@@ -132,8 +207,57 @@ where
         heartbeats,
         disagreements,
         transitions,
+        sink_errors,
         ok,
     })
+}
+
+async fn run_target_probes_concurrently(
+    cfg: &ProbeConfig,
+    http: &HttpClient,
+    now_s: i64,
+) -> Result<Vec<TargetProbeResult>, String> {
+    let total = cfg.https_targets.len() + cfg.podssh_targets.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
+    let mut join_set: JoinSet<(usize, TargetProbeResult)> = JoinSet::new();
+    let timeout_ms = cfg.timeout_ms;
+
+    for (idx, target) in cfg.https_targets.iter().enumerate() {
+        let sem = sem.clone();
+        let http = http.clone();
+        let target = target.clone();
+        let vantage = cfg.vantage.clone();
+        join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let res = probe_https_target(&http, &target, &vantage, timeout_ms, now_s).await;
+            (idx, res)
+        });
+    }
+
+    let ssh_offset = cfg.https_targets.len();
+    for (idx, target) in cfg.podssh_targets.iter().enumerate() {
+        let sem = sem.clone();
+        let target = target.clone();
+        let vantage = cfg.vantage.clone();
+        join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let res = probe_podssh_target(&target, &vantage, timeout_ms, now_s).await;
+            (ssh_offset + idx, res)
+        });
+    }
+
+    let mut indexed: Vec<(usize, TargetProbeResult)> = Vec::with_capacity(total);
+    while let Some(joined) = join_set.join_next().await {
+        let pair = joined.map_err(|e| format!("probe task failed: {e}"))?;
+        indexed.push(pair);
+    }
+
+    indexed.sort_by_key(|(idx, _)| *idx);
+    Ok(indexed.into_iter().map(|(_, res)| res).collect())
 }
 
 fn record_heartbeat_alerts(
@@ -173,7 +297,7 @@ fn record_heartbeat_alerts(
 fn is_newer_heartbeat(prev: Option<&HeartbeatV1>, next: &HeartbeatV1) -> bool {
     match prev {
         None => true,
-        Some(old) => (next.seq, next.sent_at_s) > (old.seq, old.sent_at_s),
+        Some(old) => (next.sent_at_s, next.seq) > (old.sent_at_s, old.seq),
     }
 }
 

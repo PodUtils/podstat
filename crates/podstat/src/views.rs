@@ -15,7 +15,7 @@ use podstat_schema::telemetry::{KmsgEvent, TelemetryFrame};
 use podstat_store::{InterfaceSummary, RollupPeriod, Store};
 use podstat_sysinfo::LiveHostCollector;
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -35,12 +35,12 @@ pub fn collect_live_frame(delay_ms: u64) -> TelemetryFrame {
     collector.sample(&node_id, 2, t1, &[], &[])
 }
 
-/// Open the SQLite store only when the database file already exists.
+/// Open the SQLite store in read-only mode when the database file exists.
 pub fn open_store_if_exists(db_path: &Path) -> Result<Option<Store>, String> {
     if !db_path.exists() {
         return Ok(None);
     }
-    Store::open(db_path).map(Some).map_err(|e| format!("open db {}: {e}", db_path.display()))
+    Store::open_read_only(db_path).map(Some).map_err(|e| format!("open db {}: {e}", db_path.display()))
 }
 
 /// Execute the selected top-level display view when no subcommand was passed.
@@ -50,26 +50,31 @@ pub fn run_view(cli: &Cli, db_path: &Path) -> Result<(), String> {
     }
     let limit = cli.limit.unwrap_or(DEFAULT_ROW_LIMIT);
     let iface_filter = cli.net.as_deref().filter(|s| !s.is_empty());
+    let period = selected_rollup_period(cli);
 
-    if let Some(period) = selected_rollup_period(cli) {
+    if cli.cpu {
+        return run_cpu_view(db_path, period, limit, cli.json);
+    }
+    if cli.io {
+        return run_io_view(db_path, period, limit, cli.json);
+    }
+    if cli.mem {
+        return run_mem_view(db_path, period, limit, cli.json);
+    }
+    if cli.health {
+        return run_health_view(db_path, limit, cli.json);
+    }
+    if let Some(period) = period {
         return run_rollup_view(db_path, period, iface_filter, limit, cli.json);
     }
     if cli.net.is_some() {
         return run_net_view(db_path, iface_filter, limit, cli.json);
     }
-    if cli.cpu {
-        return run_cpu_view(db_path, limit, cli.json);
-    }
-    if cli.io {
-        return run_io_view(db_path, limit, cli.json);
-    }
-    if cli.mem {
-        return run_mem_view(cli.json);
-    }
-    if cli.health {
-        return run_health_view(db_path, limit, cli.json);
-    }
     run_summary_view(db_path, cli.json)
+}
+
+fn metric_period(period: Option<RollupPeriod>) -> Option<RollupPeriod> {
+    period.filter(|p| !matches!(p, RollupPeriod::Year | RollupPeriod::Top))
 }
 
 fn selected_rollup_period(cli: &Cli) -> Option<RollupPeriod> {
@@ -190,15 +195,34 @@ fn run_net_view(db_path: &Path, iface_filter: Option<&str>, limit: usize, json_o
     }
 }
 
-fn run_cpu_view(db_path: &Path, limit: usize, json_out: bool) -> Result<(), String> {
+fn run_cpu_view(db_path: &Path, period: Option<RollupPeriod>, limit: usize, json_out: bool) -> Result<(), String> {
     let store = open_store_if_exists(db_path)?;
     let frame = collect_live_frame(250);
+    let req_period = metric_period(period);
+    let display_period = req_period.unwrap_or(RollupPeriod::FiveMin);
     let mut rollups: Vec<MetricRollupRow> = Vec::new();
     let mut canaries: Vec<CanarySummary> = Vec::new();
     if let Some(st) = &store {
-        for prefix in ["cpu.", "psi."] {
-            if let Ok(mut rows) = st.query_latest_metrics(prefix) {
-                rollups.append(&mut rows);
+        if let Some(p) = req_period {
+            for series in [
+                "cpu.user",
+                "cpu.sys",
+                "cpu.iowait",
+                "cpu.steal",
+                "cpu.run_delay",
+                "psi.cpu.some",
+                "psi.mem.some",
+                "psi.io.some",
+            ] {
+                if let Ok(mut rows) = st.query_metric(p, series, limit) {
+                    rollups.append(&mut rows);
+                }
+            }
+        } else {
+            for prefix in ["cpu.", "psi."] {
+                if let Ok(mut rows) = st.query_latest_metrics(prefix) {
+                    rollups.append(&mut rows);
+                }
             }
         }
         canaries = st.query_canary_history(limit.min(10)).unwrap_or_default();
@@ -206,6 +230,7 @@ fn run_cpu_view(db_path: &Path, limit: usize, json_out: bool) -> Result<(), Stri
 
     if json_out {
         let doc = json!({
+            "period": period_label(display_period),
             "cpu": frame.cpu,
             "psi": frame.psi,
             "rollups": rollups,
@@ -213,19 +238,40 @@ fn run_cpu_view(db_path: &Path, limit: usize, json_out: bool) -> Result<(), Stri
         });
         print_json(&doc)
     } else {
-        print!("{}", render_cpu_view_text(&frame, &rollups, &canaries));
+        print!("{}", render_cpu_view_text(&frame, display_period, &rollups, &canaries));
         Ok(())
     }
 }
 
-fn run_io_view(db_path: &Path, limit: usize, json_out: bool) -> Result<(), String> {
+fn run_io_view(db_path: &Path, period: Option<RollupPeriod>, limit: usize, json_out: bool) -> Result<(), String> {
     let store = open_store_if_exists(db_path)?;
     let frame = collect_live_frame(250);
-    let rollups = store.as_ref().and_then(|st| st.query_latest_metrics("disk.").ok()).unwrap_or_default();
+    let req_period = metric_period(period);
+    let display_period = req_period.unwrap_or(RollupPeriod::FiveMin);
+    let rollups = match (&store, req_period) {
+        (Some(st), Some(p)) => {
+            let mut series_names: BTreeSet<String> =
+                st.query_latest_metrics("disk.").unwrap_or_default().into_iter().map(|r| r.series).collect();
+            for disk in &frame.disks {
+                series_names.insert(format!("disk.{}.await_ms", disk.name));
+                series_names.insert(format!("disk.{}.util_pct", disk.name));
+            }
+            let mut out = Vec::new();
+            for series in series_names {
+                if let Ok(mut rows) = st.query_metric(p, &series, limit) {
+                    out.append(&mut rows);
+                }
+            }
+            out
+        }
+        (Some(st), None) => st.query_latest_metrics("disk.").unwrap_or_default(),
+        (None, _) => Vec::new(),
+    };
     let canaries = store.as_ref().and_then(|st| st.query_canary_history(limit.min(10)).ok()).unwrap_or_default();
 
     if json_out {
         let doc = json!({
+            "period": period_label(display_period),
             "disks": frame.disks,
             "mounts": frame.mounts,
             "rollups": rollups,
@@ -233,17 +279,27 @@ fn run_io_view(db_path: &Path, limit: usize, json_out: bool) -> Result<(), Strin
         });
         print_json(&doc)
     } else {
-        print!("{}", render_io_view_text(&frame, &rollups, &canaries));
+        print!("{}", render_io_view_text(&frame, display_period, &rollups, &canaries));
         Ok(())
     }
 }
 
-fn run_mem_view(json_out: bool) -> Result<(), String> {
+fn run_mem_view(db_path: &Path, period: Option<RollupPeriod>, limit: usize, json_out: bool) -> Result<(), String> {
+    let store = open_store_if_exists(db_path)?;
     let frame = collect_live_frame(250);
+    let display_period = metric_period(period).unwrap_or(RollupPeriod::FiveMin);
+    let rollups = match &store {
+        Some(st) => st.query_metric(display_period, "mem.used_pct", limit).unwrap_or_default(),
+        None => Vec::new(),
+    };
     if json_out {
-        print_json(&json!({ "mem": frame.mem }))
+        print_json(&json!({
+            "period": period_label(display_period),
+            "mem": frame.mem,
+            "rollups": rollups,
+        }))
     } else {
-        print!("{}", render_mem_view_text(&frame));
+        print!("{}", render_mem_view_text(&frame, display_period, &rollups));
         Ok(())
     }
 }
@@ -333,22 +389,31 @@ async fn run_live_loop(max_ticks: Option<usize>, iface_filter: Option<&str>, jso
         }
         tick += 1;
         let ts_ms = now_unix_ms();
-        let frame = collector.sample(&node_id, tick as u64, ts_ms, &include, &[]);
+        let mut frame = collector.sample(&node_id, tick as u64, ts_ms, &include, &[]);
         let mut deltas: Vec<NetDeltaSample> = Vec::with_capacity(frame.net.len());
-        for iface in &frame.net {
+        for iface in &mut frame.net {
             let raw = raw_from_sample(iface);
             if let Some(d) = tracker.update("live", ts_ms, boot_time_s, &raw, None) {
+                iface.rx_bps = d.rx_bps;
+                iface.tx_bps = d.tx_bps;
+                iface.rx_pps = d.rx_pps;
+                iface.tx_pps = d.tx_pps;
                 deltas.push(d);
             }
         }
-        if json_out {
+        let write_res = if json_out {
             let line = serde_json::to_string(&frame).map_err(|e| format!("serialize live frame: {e}"))?;
-            let _ = writeln!(stdout, "{line}");
+            writeln!(stdout, "{line}").and_then(|()| stdout.flush())
         } else {
             let line = render_live_tick_text(tick, &frame, &deltas);
-            let _ = stdout.write_all(line.as_bytes());
+            stdout.write_all(line.as_bytes()).and_then(|()| stdout.flush())
+        };
+        if let Err(err) = write_res {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                break;
+            }
+            return Err(format!("write live output: {err}"));
         }
-        let _ = stdout.flush();
     }
     Ok(())
 }

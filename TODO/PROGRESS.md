@@ -1,22 +1,18 @@
 # Progress
 
-`TODO/INDEX.md` holds 7 entries: 6 open, 0 partial, 0 blocked, 1 done.
+`TODO/INDEX.md` holds 7 entries: 0 open, 0 partial, 0 blocked, 7 done.
 
 ## State
 
-- `T-001` done: modular Rust 2024 workspace bootstrapped with `PodUtils/podcrates` `v0.87.0`, `pod-manual`, `deny.toml`, static musl CI (`x86_64` and `aarch64`), release and publish workflows, `action.yml`, and POSIX installer.
+- All planned milestones (`M0` to `M4`, `T-001` to `T-007`) are complete and verified.
 - `PodUtils/podcrates` pin at `v0.87.0` (`59a87c93e40e61e7764b585f416639f4a27ff490`); `COORD-161` test-machine scripts adopted at `5def3ef529ddb969b051db96fba1a9540f7fba79`.
-- Workflow dispatch probe passed (`issue-sync.yml` run `47044194483`).
-- Open GitHub issues mapped: `#1` (`T-002`), `#2` (`T-002`, `T-003`), `#3` (`T-004`, `T-005`, `T-006`, `T-007`), and `#4` (`COORD-001`).
+- Static `x86_64` (5.2 MiB) and `aarch64` (4.7 MiB) musl release binaries pass `check-static.sh`, `pod-manual`, `cargo deny`, `podlab` (5/5 hostile profiles), offline POSIX installer blind QA, and live Debian 13 VPS tests (`4.4-7.7 MiB` RSS, `~0.06%` CPU at 10 s interval, live `/dev/kmsg` fault injection, cgroup-throttled noisy-neighbor canary at `0%` steal, concurrent unprivileged read-only DB access).
+- GitHub issues `#1`, `#2`, and `#3` are closed in the record; `#4` (`COORD-001`) remains open awaiting `podcrates` acknowledgment.
+- Release `v0.1.0-beta.1` ready for publication (`docs/releases/v0.1.0-beta.1.md`).
 
 ## Work order
 
-1. `T-002`: Dual-clock node state evaluator for heartbeat silence and stalled progress age (`GitHub #1`).
-2. `T-003`: Outside HTTPS and node prober, heartbeat monitor, and alert sinks for cfb ask `A-X-09` (`GitHub #2`).
-3. `T-004`: Pure-Rust Linux telemetry collectors, kernel watchdog, and structured hostinfo (`GitHub #3`).
-4. `T-005`: Noisy-neighbor low-IPC, memory-latency, and fsync canary with `podstat bench` (`GitHub #3`).
-5. `T-006`: Bounded SQLite WAL rollup store, streaming quantiles, `vnstat` importer, daemon, and CLI (`GitHub #3`).
-6. `T-007`: Hostile-host verification, real-VPS battle-hardening, blind QA, and `v0.1.0-beta.1` release (`GitHub #3`).
+None. All tracked entries are done.
 
 ## Questions for the owner
 

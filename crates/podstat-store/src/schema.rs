@@ -2,7 +2,7 @@
 //! SQLite WAL PRAGMAs and bounded `STRICT` schema DDL for `podstat-store`.
 
 use crate::error::StoreError;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// Current SQLite schema version recorded in `meta`.
 pub const SCHEMA_VERSION: &str = "1";
@@ -13,8 +13,9 @@ PRAGMA page_size = 4096;
 PRAGMA auto_vacuum = INCREMENTAL;
 ";
 
-/// Low-RSS WAL PRAGMAs applied on every connection open.
+/// Low-RSS WAL PRAGMAs applied on every writable connection open.
 pub const OPEN_PRAGMAS: &str = "\
+PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -23,7 +24,15 @@ PRAGMA mmap_size = 0;
 PRAGMA temp_store = MEMORY;
 PRAGMA wal_autocheckpoint = 64;
 PRAGMA journal_size_limit = 524288;
+";
+
+/// Low-RSS PRAGMAs applied on every read-only connection open.
+pub const READ_ONLY_PRAGMAS: &str = "\
 PRAGMA busy_timeout = 5000;
+PRAGMA query_only = ON;
+PRAGMA cache_size = -512;
+PRAGMA mmap_size = 0;
+PRAGMA temp_store = MEMORY;
 ";
 
 /// Full `STRICT` schema DDL for all rollup, watchdog, canary, and alert tables.
@@ -228,6 +237,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     severity TEXT NOT NULL,
     active INTEGER NOT NULL,
     consecutive_failures INTEGER NOT NULL,
+    consecutive_ok INTEGER NOT NULL DEFAULT 0,
     opened_at_s INTEGER,
     last_change_s INTEGER NOT NULL,
     message TEXT NOT NULL,
@@ -235,11 +245,51 @@ CREATE TABLE IF NOT EXISTS alerts (
 ) STRICT, WITHOUT ROWID;
 ";
 
-/// Applies PRAGMAs, creates all tables, and records the schema version.
+/// Applies PRAGMAs, creates missing tables, migrates `alerts`, and records schema version.
 pub fn initialize(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    if has_current_schema(conn)? {
+        conn.execute_batch(OPEN_PRAGMAS)?;
+        ensure_alerts_consecutive_ok(conn)?;
+        return Ok(());
+    }
     conn.execute_batch(CREATION_PRAGMAS)?;
     conn.execute_batch(OPEN_PRAGMAS)?;
     conn.execute_batch(SCHEMA_DDL)?;
+    ensure_alerts_consecutive_ok(conn)?;
     conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('schema_version', ?1)", [SCHEMA_VERSION])?;
+    Ok(())
+}
+
+fn has_current_schema(conn: &Connection) -> Result<bool, StoreError> {
+    let has_meta: Option<i64> = conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'", [], |row| row.get(0))
+        .optional()?;
+    if has_meta.is_none() {
+        return Ok(false);
+    }
+    let version: Option<String> =
+        conn.query_row("SELECT v FROM meta WHERE k = 'schema_version'", [], |row| row.get(0)).optional()?;
+    Ok(version.as_deref() == Some(SCHEMA_VERSION))
+}
+
+fn ensure_alerts_consecutive_ok(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(alerts)")?;
+    let mut rows = stmt.query([])?;
+    let mut has_table = false;
+    let mut has_col = false;
+    while let Some(row) = rows.next()? {
+        has_table = true;
+        let name: String = row.get(1)?;
+        if name == "consecutive_ok" {
+            has_col = true;
+            break;
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    if has_table && !has_col {
+        conn.execute_batch("ALTER TABLE alerts ADD COLUMN consecutive_ok INTEGER NOT NULL DEFAULT 0;")?;
+    }
     Ok(())
 }

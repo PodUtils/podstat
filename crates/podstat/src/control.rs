@@ -9,7 +9,9 @@ use podstat_schema::telemetry::TelemetryFrame;
 use podstat_schema::{Envelope, SCHEMA_SNAPSHOT_V1};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 /// Shared daemon state read by the local `pod-control` socket handler.
@@ -176,7 +178,7 @@ impl pod_control::Host for PodstatControlHost {
     }
 
     fn reload(&mut self, _cx: &mut pod_control::Context) -> pod_control::Outcome {
-        Ok(json!({ "reloaded": true }))
+        Ok(json!({ "reloaded": false, "note": "reload requires restart" }))
     }
 
     fn drain(&mut self, drain: pod_control::Drain, _cx: &mut pod_control::Context) -> pod_control::Outcome {
@@ -196,8 +198,11 @@ impl pod_control::Host for PodstatControlHost {
     fn extra(&mut self, name: &str, _params: &Value, _cx: &mut pod_control::Context) -> pod_control::Outcome {
         match name {
             "snapshot" => {
-                let guard = self.state.lock().map_err(|_| lock_fault())?;
-                let Some(frame) = guard.latest_frame.clone() else {
+                let frame = {
+                    let guard = self.state.lock().map_err(|_| lock_fault())?;
+                    guard.latest_frame.clone()
+                };
+                let Some(frame) = frame else {
                     return Err(pod_control::Fault::new(
                         pod_control::Code::Busy,
                         "no telemetry snapshot collected yet",
@@ -209,17 +214,31 @@ impl pod_control::Host for PodstatControlHost {
                 })
             }
             "info" => {
-                let mut guard = self.state.lock().map_err(|_| lock_fault())?;
-                if guard.info.is_none() {
-                    guard.info = Some(podstat_sysinfo::hostinfo::collect_host_info());
-                }
-                serde_json::to_value(guard.info.as_ref()).map_err(|e| {
+                // Release lock before probing host inventory so daemon ticks do not block.
+                let cached = {
+                    let guard = self.state.lock().map_err(|_| lock_fault())?;
+                    guard.info.clone()
+                };
+                let info = match cached {
+                    Some(info) => info,
+                    None => {
+                        let collected = podstat_sysinfo::hostinfo::collect_host_info();
+                        if let Ok(mut guard) = self.state.lock() {
+                            guard.info = Some(collected.clone());
+                        }
+                        collected
+                    }
+                };
+                serde_json::to_value(info).map_err(|e| {
                     pod_control::Fault::new(pod_control::Code::Internal, format!("serialize host info: {e}"))
                 })
             }
             "alerts" => {
-                let guard = self.state.lock().map_err(|_| lock_fault())?;
-                serde_json::to_value(&guard.alerts)
+                let alerts = {
+                    let guard = self.state.lock().map_err(|_| lock_fault())?;
+                    guard.alerts.clone()
+                };
+                serde_json::to_value(alerts)
                     .map_err(|e| pod_control::Fault::new(pod_control::Code::Internal, format!("serialize alerts: {e}")))
             }
             _ => Err(pod_control::Fault::new(pod_control::Code::Unsupported, "unknown control method")),

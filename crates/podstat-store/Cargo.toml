@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+libc.workspace = true
 podstat-core.workspace = true
 podstat-schema.workspace = true
 rusqlite.workspace = true

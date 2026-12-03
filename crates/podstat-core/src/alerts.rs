@@ -9,7 +9,7 @@ pub use host_rules::{HostThresholdConfig, evaluate_host_alerts};
 
 use podstat_schema::prober::{AlertSeverity, AlertState, AlertTransition, TargetProbeResult, VantageDisagreement};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Consecutive failure and recovery counts required to change alert state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,8 +29,6 @@ impl Default for AlertPolicy {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AlertEngine {
     states: BTreeMap<String, AlertState>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    consecutive_ok: BTreeMap<String, u32>,
 }
 
 impl AlertEngine {
@@ -41,7 +39,7 @@ impl AlertEngine {
 
     /// Restores an alert engine from persisted alert states.
     pub fn from_states(states: BTreeMap<String, AlertState>) -> Self {
-        Self { states, consecutive_ok: BTreeMap::new() }
+        Self { states }
     }
 
     /// Returns all tracked alert states keyed by alert key.
@@ -57,6 +55,11 @@ impl AlertEngine {
     /// Returns all currently active alerts in deterministic key order.
     pub fn active_alerts(&self) -> Vec<AlertState> {
         self.states.values().filter(|s| s.active).cloned().collect()
+    }
+
+    /// Removes inactive alert states whose key starts with `prefix` and is absent from `keep_keys`.
+    pub fn prune_inactive_prefix(&mut self, prefix: &str, keep_keys: &BTreeSet<String>) {
+        self.states.retain(|key, state| !key.starts_with(prefix) || state.active || keep_keys.contains(key));
     }
 
     /// Records one check observation and returns a transition only when state flips.
@@ -80,6 +83,7 @@ impl AlertEngine {
             severity,
             active: false,
             consecutive_failures: 0,
+            consecutive_ok: 0,
             opened_at_s: None,
             last_change_s: now_s,
             message: message.to_string(),
@@ -87,7 +91,7 @@ impl AlertEngine {
         });
 
         if !ok {
-            self.consecutive_ok.insert(key.to_string(), 0);
+            state.consecutive_ok = 0;
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             state.severity = severity;
             state.message = message.to_string();
@@ -110,9 +114,9 @@ impl AlertEngine {
         }
 
         state.consecutive_failures = 0;
-        let ok_count = self.consecutive_ok.entry(key.to_string()).and_modify(|c| *c = c.saturating_add(1)).or_insert(1);
+        state.consecutive_ok = state.consecutive_ok.saturating_add(1);
 
-        if state.active && *ok_count >= close_after {
+        if state.active && state.consecutive_ok >= close_after {
             state.active = false;
             state.opened_at_s = None;
             state.last_change_s = now_s;

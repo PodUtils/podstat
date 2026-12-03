@@ -36,6 +36,7 @@ where
     F: Fn(&str) -> Option<String>,
 {
     validate_config(cfg, subject)?;
+    let creds = resolve_credentials(cfg, env_get)?;
     let deadline = Instant::now() + timeout.max(Duration::from_millis(1));
     let addr = (cfg.host.as_str(), cfg.port);
 
@@ -61,25 +62,24 @@ where
         let mut tls_reader = BufReader::new(tls);
         send_cmd(&mut tls_reader, deadline, "EHLO podstat\r\n").await?;
         expect_code(&mut tls_reader, deadline, &[250], "EHLO after STARTTLS").await?;
-        finish_session(&mut tls_reader, cfg, subject, body, deadline, env_get).await
+        finish_session(&mut tls_reader, cfg, subject, body, deadline, creds.as_ref()).await
     } else {
-        finish_session(&mut reader, cfg, subject, body, deadline, env_get).await
+        finish_session(&mut reader, cfg, subject, body, deadline, creds.as_ref()).await
     }
 }
 
-async fn finish_session<S, F>(
+async fn finish_session<S>(
     reader: &mut BufReader<S>,
     cfg: &SmtpSinkConfig,
     subject: &str,
     body: &str,
     deadline: Instant,
-    env_get: &F,
+    creds: Option<&(String, String)>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-    F: Fn(&str) -> Option<String>,
 {
-    if let Some((user, pass)) = resolve_credentials(cfg, env_get)? {
+    if let Some((user, pass)) = creds {
         let mut raw = Vec::with_capacity(user.len() + pass.len() + 2);
         raw.push(0);
         raw.extend_from_slice(user.as_bytes());
@@ -113,32 +113,36 @@ where
     Ok(())
 }
 
-fn validate_config(cfg: &SmtpSinkConfig, subject: &str) -> Result<(), String> {
-    if cfg.host.trim().is_empty() || has_control_break(&cfg.host) {
+pub(crate) fn validate_config(cfg: &SmtpSinkConfig, subject: &str) -> Result<(), String> {
+    if cfg.host.is_empty() || has_invalid_host_char(&cfg.host) {
         return Err("SMTP host is empty or contains invalid characters".to_string());
     }
-    if cfg.from.trim().is_empty() || has_control_break(&cfg.from) {
+    if cfg.from.is_empty() || has_invalid_envelope_char(&cfg.from) {
         return Err("SMTP from address is empty or contains invalid characters".to_string());
     }
     if cfg.to.is_empty() {
         return Err("SMTP recipient list is empty".to_string());
     }
     for rcpt in &cfg.to {
-        if rcpt.trim().is_empty() || has_control_break(rcpt) {
+        if rcpt.is_empty() || has_invalid_envelope_char(rcpt) {
             return Err("SMTP recipient is empty or contains invalid characters".to_string());
         }
     }
-    if has_control_break(subject) {
-        return Err("SMTP subject contains line breaks".to_string());
+    if subject.bytes().any(|b| b.is_ascii_control()) {
+        return Err("SMTP subject contains control characters".to_string());
     }
     Ok(())
 }
 
-fn has_control_break(value: &str) -> bool {
-    value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+fn has_invalid_host_char(value: &str) -> bool {
+    value.chars().any(|c| c.is_ascii_control() || c.is_whitespace())
 }
 
-fn resolve_credentials<F>(cfg: &SmtpSinkConfig, env_get: &F) -> Result<Option<(String, String)>, String>
+fn has_invalid_envelope_char(value: &str) -> bool {
+    value.chars().any(|c| c.is_ascii_control() || c.is_whitespace() || matches!(c, '<' | '>'))
+}
+
+pub(crate) fn resolve_credentials<F>(cfg: &SmtpSinkConfig, env_get: &F) -> Result<Option<(String, String)>, String>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -149,6 +153,9 @@ where
                 env_get(u_var).filter(|v| !v.is_empty()).ok_or_else(|| format!("SMTP env var {u_var} is not set"))?;
             let pass =
                 env_get(p_var).filter(|v| !v.is_empty()).ok_or_else(|| format!("SMTP env var {p_var} is not set"))?;
+            if user.contains('\0') || pass.contains('\0') {
+                return Err("SMTP credentials must not contain NUL bytes".to_string());
+            }
             Ok(Some((user, pass)))
         }
         _ => Err("SMTP auth requires both username_env and password_env".to_string()),
@@ -160,12 +167,12 @@ pub(crate) fn format_rfc5322_message(from: &str, to: &[String], subject: &str, b
         "From: {from}\r\nTo: {}\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
         to.join(", ")
     );
-    for line in body.split('\n') {
-        let clean = line.strip_suffix('\r').unwrap_or(line);
-        if clean.starts_with('.') {
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    for line in normalized.split('\n') {
+        if line.starts_with('.') {
             out.push('.');
         }
-        out.push_str(clean);
+        out.push_str(line);
         out.push_str("\r\n");
     }
     out.push_str(".\r\n");

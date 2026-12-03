@@ -7,7 +7,7 @@ use podstat_schema::telemetry::TelemetryFrame;
 /// Pluggable telemetry collector contract.
 pub trait TelemetryCollector {
     fn name(&self) -> &'static str;
-    fn collect(&mut self, ts_ms: i64) -> CollectorStatus;
+    fn collect(&mut self, frame: &mut TelemetryFrame) -> CollectorStatus;
 }
 
 /// Pluggable telemetry sink contract for exporters, stores, and hub streams.
@@ -255,5 +255,46 @@ mod tests {
         let leap_ts = 1_709_210_096;
         assert_eq!(month_start_utc(leap_ts), 1_706_745_600);
         assert_eq!(year_start_utc(leap_ts), 1_704_067_200);
+    }
+
+    #[test]
+    fn custom_telemetry_collector_writes_into_frame_ext() {
+        use podstat_schema::SCHEMA_SNAPSHOT_V1;
+        use podstat_schema::telemetry::HealthSummary;
+        use std::collections::BTreeMap;
+
+        struct ExtCollector;
+
+        impl TelemetryCollector for ExtCollector {
+            fn name(&self) -> &'static str {
+                "custom_ext"
+            }
+
+            fn collect(&mut self, frame: &mut TelemetryFrame) -> CollectorStatus {
+                frame.ext.insert(self.name().to_string(), serde_json::json!({ "ok": true }));
+                CollectorStatus::Ok
+            }
+        }
+
+        let mut frame = TelemetryFrame {
+            schema: SCHEMA_SNAPSHOT_V1.to_string(),
+            node_id: "node-1".to_string(),
+            seq: 1,
+            ts_ms: 1_000,
+            uptime_s: 60.0,
+            collectors: BTreeMap::new(),
+            net: Vec::new(),
+            cpu: None,
+            psi: None,
+            disks: Vec::new(),
+            mounts: Vec::new(),
+            mem: None,
+            canary: None,
+            health: HealthSummary::default(),
+            ext: BTreeMap::new(),
+        };
+        let mut collector = ExtCollector;
+        assert_eq!(collector.collect(&mut frame), CollectorStatus::Ok);
+        assert_eq!(frame.ext.get("custom_ext"), Some(&serde_json::json!({ "ok": true })));
     }
 }

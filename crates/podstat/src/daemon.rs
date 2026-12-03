@@ -3,21 +3,50 @@
 
 use crate::cli::DaemonArgs;
 use crate::control::{ControlHandle, ControlState};
-use crate::daemon_flush::{FlushCounts, NetAccum, accumulate_metrics, accumulate_net, checkpoint_store, flush_rollups};
-use crate::paths::{DaemonConfig, atomic_write, now_unix_ms, now_unix_s};
+use crate::daemon_flush::{
+    FlushCounts, HeartbeatSink, NetAccum, accumulate_metrics, accumulate_net, checkpoint_store, flush_rollups,
+};
+use crate::paths::{DaemonConfig, now_unix_ms, now_unix_s};
 use podstat_bench::{BenchOptions, CanaryBaseline, IdleCanaryGate, run_bench, to_summary};
-use podstat_core::{AlertEngine, CounterDeltaTracker, HostThresholdConfig, SmallRing, evaluate_host_alerts};
-use podstat_schema::SCHEMA_HEARTBEAT_V1;
-use podstat_schema::prober::{AlertState, HeartbeatV1};
+use podstat_core::{
+    AlertEngine, CounterDeltaTracker, HostThresholdConfig, SmallRing, TelemetrySink, evaluate_host_alerts,
+};
+use podstat_schema::prober::{AlertSeverity, AlertState};
 use podstat_schema::telemetry::TelemetryFrame;
 use podstat_store::{Store, floor_5m};
-use podstat_sysinfo::{LiveHostCollector, compact_node_health};
+use podstat_sysinfo::LiveHostCollector;
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Significant persisted alert fields that trigger immediate SQLite writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AlertPersistKey {
+    active: bool,
+    severity: AlertSeverity,
+    consecutive_failures: u32,
+    active_ok: u32,
+    opened_at_s: Option<i64>,
+    last_change_s: i64,
+    external_ref: Option<String>,
+}
+
+impl AlertPersistKey {
+    fn from_state(s: &AlertState) -> Self {
+        Self {
+            active: s.active,
+            severity: s.severity,
+            consecutive_failures: s.consecutive_failures,
+            active_ok: if s.active { s.consecutive_ok } else { 0 },
+            opened_at_s: s.opened_at_s,
+            last_change_s: s.last_change_s,
+            external_ref: s.external_ref.clone(),
+        }
+    }
+}
 
 struct DaemonRuntime {
     cfg: DaemonConfig,
@@ -27,15 +56,17 @@ struct DaemonRuntime {
     collector: LiveHostCollector,
     delta_tracker: CounterDeltaTracker,
     alert_engine: AlertEngine,
+    persisted_alert_keys: BTreeMap<String, AlertPersistKey>,
     canary_gate: IdleCanaryGate,
     boot_time_s: Option<i64>,
     net_accums: BTreeMap<String, NetAccum>,
     metric_rings: BTreeMap<String, SmallRing>,
     seen_kmsg: HashSet<(u64, i64)>,
+    sinks: Vec<Box<dyn TelemetrySink>>,
     seq: u64,
     active_5m_bucket: i64,
-    last_flush_s: i64,
-    last_checkpoint_s: i64,
+    last_flush_mono: Instant,
+    last_ckpt_mono: Instant,
     latest_frame: Option<TelemetryFrame>,
     control_state: Arc<Mutex<ControlState>>,
     control_handle: Option<ControlHandle>,
@@ -54,6 +85,8 @@ pub fn run_daemon(db_path: &Path, args: &DaemonArgs, json_out: bool) -> Result<(
         .into_iter()
         .map(|a| (a.key.clone(), a))
         .collect();
+    let persisted_alert_keys: BTreeMap<String, AlertPersistKey> =
+        persisted_alerts.iter().map(|(k, v)| (k.clone(), AlertPersistKey::from_state(v))).collect();
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let control_state = Arc::new(Mutex::new(ControlState::new(node_id.clone(), Arc::clone(&stop_flag))));
@@ -67,6 +100,7 @@ pub fn run_daemon(db_path: &Path, args: &DaemonArgs, json_out: bool) -> Result<(
     };
 
     let now_s = now_unix_s();
+    let now_mono = Instant::now();
     let boot_time_s = podstat_sysinfo::cpu::read_proc_stat().ok().map(|s| s.btime);
     let mut rt = DaemonRuntime {
         canary_gate: IdleCanaryGate::new(cfg.canary.clone()),
@@ -77,18 +111,28 @@ pub fn run_daemon(db_path: &Path, args: &DaemonArgs, json_out: bool) -> Result<(
         collector: LiveHostCollector::new(),
         delta_tracker: CounterDeltaTracker::new(),
         alert_engine: AlertEngine::from_states(persisted_alerts),
+        persisted_alert_keys,
         boot_time_s,
         net_accums: BTreeMap::new(),
         metric_rings: BTreeMap::new(),
         seen_kmsg: HashSet::new(),
+        sinks: Vec::new(),
         seq: 0,
         active_5m_bucket: floor_5m(now_s),
-        last_flush_s: now_s,
-        last_checkpoint_s: now_s,
+        last_flush_mono: now_mono,
+        last_ckpt_mono: now_mono,
         latest_frame: None,
         control_state,
         control_handle,
     };
+
+    if let Some(hb_path) = rt.cfg.heartbeat_out.clone() {
+        rt.register_sink(Box::new(HeartbeatSink {
+            node_id: rt.node_id.clone(),
+            out_path: hb_path,
+            progress_file: rt.cfg.progress_file.clone(),
+        }));
+    }
 
     if args.once {
         return run_once(&mut rt, db_path, json_out);
@@ -105,8 +149,8 @@ fn run_once(rt: &mut DaemonRuntime, db_path: &Path, json_out: bool) -> Result<()
     let _ = rt.tick(false)?;
     std::thread::sleep(Duration::from_millis(200));
     let frame = rt.tick(true)?;
-    let bucket_ts = floor_5m(frame.ts_ms.div_euclid(1_000));
-    let flushed = rt.flush(bucket_ts)?;
+    let now_s = frame.ts_ms.div_euclid(1_000);
+    let flushed = rt.flush(floor_5m(now_s), now_s)?;
     checkpoint_store(&mut rt.store)?;
 
     if json_out {
@@ -128,27 +172,41 @@ fn run_once(rt: &mut DaemonRuntime, db_path: &Path, json_out: bool) -> Result<()
 
 async fn run_loop(rt: &mut DaemonRuntime, stop_flag: &Arc<AtomicBool>) -> Result<(), String> {
     let interval = Duration::from_secs(rt.cfg.interval_s.max(1));
+    let flush_span = Duration::from_secs(rt.cfg.flush_interval_s);
+    let ckpt_span = Duration::from_secs(rt.cfg.checkpoint_interval_s);
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+    // Prime counter baselines so tick 1 computes real CPU and disk deltas.
+    let _ = rt.tick(false)?;
+    let warmup = Duration::from_millis(200).min(interval);
+    #[cfg(unix)]
+    let stopped_early = wait_or_stop(warmup, stop_flag, sigterm.as_mut()).await;
+    #[cfg(not(unix))]
+    let stopped_early = wait_or_stop(warmup, stop_flag).await;
+    if stopped_early {
+        return Ok(());
+    }
 
     while !stop_flag.load(Ordering::Relaxed) {
         let frame = rt.tick(true)?;
         let now_s = frame.ts_ms.div_euclid(1_000);
+        let now_mono = Instant::now();
         let current_bucket = floor_5m(now_s);
 
-        let crossed_bucket = current_bucket > rt.active_5m_bucket;
-        let flush_due = now_s.saturating_sub(rt.last_flush_s) >= rt.cfg.flush_interval_s as i64;
+        let crossed_bucket = current_bucket != rt.active_5m_bucket;
+        let flush_due = now_mono.saturating_duration_since(rt.last_flush_mono) >= flush_span;
         if crossed_bucket || flush_due {
             let flush_bucket = if crossed_bucket { rt.active_5m_bucket } else { current_bucket };
-            rt.flush(flush_bucket)?;
+            rt.flush(flush_bucket, now_s)?;
             rt.active_5m_bucket = current_bucket;
-            rt.last_flush_s = now_s;
+            rt.last_flush_mono = now_mono;
         }
 
-        let ckpt_due = now_s.saturating_sub(rt.last_checkpoint_s) >= rt.cfg.checkpoint_interval_s as i64;
+        let ckpt_due = now_mono.saturating_duration_since(rt.last_ckpt_mono) >= ckpt_span;
         if ckpt_due {
             checkpoint_store(&mut rt.store)?;
-            rt.last_checkpoint_s = now_s;
+            rt.last_ckpt_mono = now_mono;
         }
 
         #[cfg(unix)]
@@ -161,7 +219,7 @@ async fn run_loop(rt: &mut DaemonRuntime, stop_flag: &Arc<AtomicBool>) -> Result
     }
 
     let final_ts = rt.latest_frame.as_ref().map_or_else(now_unix_s, |f| f.ts_ms.div_euclid(1_000));
-    rt.flush(floor_5m(final_ts))?;
+    rt.flush(floor_5m(final_ts), final_ts)?;
     checkpoint_store(&mut rt.store)?;
     Ok(())
 }
@@ -224,6 +282,17 @@ async fn wait_or_stop(interval: Duration, stop_flag: &Arc<AtomicBool>) -> bool {
 }
 
 impl DaemonRuntime {
+    fn register_sink(&mut self, sink: Box<dyn TelemetrySink>) {
+        self.sinks.push(sink);
+    }
+
+    fn dispatch_sinks(&mut self, frame: &TelemetryFrame) -> Result<(), String> {
+        for sink in &mut self.sinks {
+            sink.emit(frame).map_err(|e| format!("sink {}: {e}", sink.name()))?;
+        }
+        Ok(())
+    }
+
     fn tick(&mut self, emit_outputs: bool) -> Result<TelemetryFrame, String> {
         self.seq = self.seq.saturating_add(1);
         let ts_ms = now_unix_ms();
@@ -234,12 +303,12 @@ impl DaemonRuntime {
 
         self.persist_new_kmsg(&frame)?;
         accumulate_net(&mut self.delta_tracker, &mut self.net_accums, self.boot_time_s, &frame, ts_ms);
-        accumulate_metrics(&mut self.metric_rings, &frame);
 
         if emit_outputs {
+            accumulate_metrics(&mut self.metric_rings, &frame);
             self.maybe_run_canary(&mut frame, now_s)?;
             self.evaluate_alerts(&mut frame, now_s)?;
-            self.emit_heartbeat(&frame, now_s)?;
+            self.dispatch_sinks(&frame)?;
             self.update_control(&frame);
         }
 
@@ -296,35 +365,40 @@ impl DaemonRuntime {
         for acc in self.net_accums.values() {
             monthly_bytes = monthly_bytes.saturating_add(acc.rx_bytes).saturating_add(acc.tx_bytes);
         }
-        let _transitions = evaluate_host_alerts(frame, monthly_bytes, &self.thresholds, &mut self.alert_engine, now_s);
+        let transitions = evaluate_host_alerts(frame, monthly_bytes, &self.thresholds, &mut self.alert_engine, now_s);
         frame.health.active_alerts = self.alert_engine.active_alerts();
         frame.health.degraded |= !frame.health.active_alerts.is_empty();
-        for state in self.alert_engine.states().values() {
-            self.store.save_alert(state).map_err(|e| format!("save alert {}: {e}", state.key))?;
+
+        let transition_keys: HashSet<&str> = transitions.iter().map(|t| t.key.as_str()).collect();
+        let changed: Vec<&AlertState> = self
+            .alert_engine
+            .states()
+            .iter()
+            .filter(|(key, state)| {
+                transition_keys.contains(key.as_str())
+                    || self.persisted_alert_keys.get(*key) != Some(&AlertPersistKey::from_state(state))
+            })
+            .map(|(_, state)| state)
+            .collect();
+        if !changed.is_empty() {
+            self.store.save_alerts_batch(&changed).map_err(|e| format!("save alerts batch: {e}"))?;
+            for state in changed {
+                self.persisted_alert_keys.insert(state.key.clone(), AlertPersistKey::from_state(state));
+            }
         }
         Ok(())
     }
 
-    fn emit_heartbeat(&self, frame: &TelemetryFrame, now_s: i64) -> Result<(), String> {
-        let Some(path) = &self.cfg.heartbeat_out else {
+    fn sync_all_alerts(&mut self) -> Result<(), String> {
+        let all: Vec<&AlertState> = self.alert_engine.states().values().collect();
+        if all.is_empty() {
             return Ok(());
-        };
-        let progress = self
-            .cfg
-            .progress_file
-            .as_deref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str::<BTreeMap<String, u64>>(&s).ok());
-        let hb = HeartbeatV1 {
-            schema: SCHEMA_HEARTBEAT_V1.to_string(),
-            node: self.node_id.clone(),
-            seq: frame.seq,
-            sent_at_s: now_s,
-            progress,
-            health: Some(compact_node_health(frame)),
-        };
-        let body = serde_json::to_vec_pretty(&hb).map_err(|e| format!("serialize heartbeat failed: {e}"))?;
-        atomic_write(path, &body)
+        }
+        self.store.save_alerts_batch(&all).map_err(|e| format!("sync alerts batch: {e}"))?;
+        for state in all {
+            self.persisted_alert_keys.insert(state.key.clone(), AlertPersistKey::from_state(state));
+        }
+        Ok(())
     }
 
     fn update_control(&self, frame: &TelemetryFrame) {
@@ -341,7 +415,15 @@ impl DaemonRuntime {
         }
     }
 
-    fn flush(&mut self, bucket_ts: i64) -> Result<FlushCounts, String> {
+    fn flush(&mut self, bucket_ts: i64, now_s: i64) -> Result<FlushCounts, String> {
+        self.delta_tracker.prune_stale(600.0, now_s as f64);
+        if let Some(frame) = &self.latest_frame {
+            let active_mount_keys: BTreeSet<String> =
+                frame.mounts.iter().map(|m| format!("host.disk.space:{}", m.mountpoint)).collect();
+            self.alert_engine.prune_inactive_prefix("host.disk.space:", &active_mount_keys);
+            self.persisted_alert_keys.retain(|k, _| self.alert_engine.states().contains_key(k));
+        }
+        self.sync_all_alerts()?;
         let counts = flush_rollups(
             &mut self.store,
             &mut self.net_accums,

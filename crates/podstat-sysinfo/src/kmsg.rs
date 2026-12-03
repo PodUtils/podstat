@@ -44,14 +44,19 @@ fn extract_hrtimer_ns(msg: &str) -> Option<u64> {
     if after.starts_with("ns") { digits.parse::<u64>().ok() } else { None }
 }
 
+const HRTIMER_STALL_MIN_NS: u64 = 1_000_000;
+
 /// Classify a kernel message into a watched stall or error class `(kind, severity, duration_ns)`.
 pub fn classify_kmsg_message(msg: &str) -> Option<(KmsgKind, u8, Option<u64>)> {
     if msg.contains("BUG: soft lockup") {
         return Some((KmsgKind::SoftLockup, 2, None));
     }
     if msg.contains("hrtimer: interrupt took ") {
-        let dur = extract_hrtimer_ns(msg);
-        return Some((KmsgKind::HrtimerStall, 3, dur));
+        let dur = extract_hrtimer_ns(msg)?;
+        if dur >= HRTIMER_STALL_MIN_NS {
+            return Some((KmsgKind::HrtimerStall, 3, Some(dur)));
+        }
+        return None;
     }
     if (msg.contains("rcu_sched") || msg.contains("rcu_preempt") || msg.contains("rcu: INFO:")) && msg.contains("stall")
     {
@@ -251,6 +256,8 @@ mod tests {
                 Some((KmsgKind::SoftLockup, 2, None)),
             ),
             ("4,101,13000000,-;hrtimer: interrupt took 4819200 ns", Some((KmsgKind::HrtimerStall, 3, Some(4_819_200)))),
+            ("4,101,13000000,-;hrtimer: interrupt took 1000000 ns", Some((KmsgKind::HrtimerStall, 3, Some(1_000_000)))),
+            ("4,101,13000000,-;hrtimer: interrupt took 500000 ns", None),
             ("3,102,14000000,-;rcu: INFO: rcu_sched self-detected stall on CPU", Some((KmsgKind::RcuStall, 2, None))),
             ("3,103,15000000,-;rcu_preempt detected stalls on CPUs/tasks:", Some((KmsgKind::RcuStall, 2, None))),
             (

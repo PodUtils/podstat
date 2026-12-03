@@ -154,6 +154,11 @@ fn system_page_size() -> usize {
     4096
 }
 
+fn round_up_page(bytes: usize, page_size: usize) -> usize {
+    let mask = page_size.saturating_sub(1);
+    bytes.checked_add(mask).expect("memory probe allocation size overflow") & !mask
+}
+
 struct AlignedNodeRing {
     ptr: NonNull<CacheNode>,
     len: usize,
@@ -164,16 +169,18 @@ struct AlignedNodeRing {
 impl AlignedNodeRing {
     fn allocate(node_count: usize, thp_pref: ThpPreference) -> Self {
         let len = node_count.max(1);
-        let byte_len = len.checked_mul(CACHE_LINE_BYTES).expect("memory probe working set overflow");
-        let align = system_page_size().max(CACHE_LINE_BYTES);
-        let layout = Layout::from_size_align(byte_len, align).expect("valid ring layout");
+        let raw_bytes = len.checked_mul(CACHE_LINE_BYTES).expect("memory probe working set overflow");
+        let align = system_page_size().max(4096).max(CACHE_LINE_BYTES);
+        // Round allocation size to whole pages so `madvise` spans only this allocation.
+        let alloc_bytes = round_up_page(raw_bytes, align);
+        let layout = Layout::from_size_align(alloc_bytes, align).expect("valid ring layout");
 
-        // SAFETY: `layout.size() > 0` because `len >= 1` and `CACHE_LINE_BYTES == 64`.
+        // SAFETY: `layout.size() > 0` because `len >= 1` and `alloc_bytes >= align`.
         let raw = unsafe { alloc_zeroed(layout) };
         let Some(ptr) = NonNull::new(raw.cast::<CacheNode>()) else {
             handle_alloc_error(layout);
         };
-        let thp_mode = apply_madvise(ptr.as_ptr(), byte_len, thp_pref);
+        let thp_mode = apply_madvise(ptr.as_ptr(), alloc_bytes, thp_pref);
         Self { ptr, len, layout, thp_mode }
     }
 
@@ -321,5 +328,16 @@ mod tests {
         assert!(res.p99_ns >= res.p95_ns);
         assert!(res.max_ns >= res.p99_ns);
         assert!(res.spread_p95_p50.is_finite());
+    }
+
+    #[test]
+    fn node_ring_rounds_allocation_up_to_page_multiple() {
+        let page = system_page_size().max(4096);
+        for n in [1usize, 17, 64, 65] {
+            let ring = AlignedNodeRing::allocate(n, ThpPreference::Default);
+            assert_eq!(ring.len, n);
+            assert_eq!(ring.layout.size() % page, 0);
+            assert!(ring.layout.size() >= n * CACHE_LINE_BYTES);
+        }
     }
 }

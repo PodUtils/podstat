@@ -171,8 +171,9 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 
 /// Decide whether an interface should be included in telemetry frames.
 ///
-/// Excludes `lo` by default when `include_globs` is empty. Keeps bridges, VLANs,
-/// `tailscale0`, WireGuard (`wg*`), and physical NICs unless matched by `exclude_globs`.
+/// Excludes `lo` and ephemeral container `veth*` interfaces by default when
+/// `include_globs` is empty. Keeps bridges, VLANs, `tailscale0`, WireGuard
+/// (`wg*`), and physical NICs unless matched by `exclude_globs`.
 pub fn should_include_iface(name: &str, include_globs: &[String], exclude_globs: &[String]) -> bool {
     if exclude_globs.iter().any(|pat| glob_match(pat, name)) {
         return false;
@@ -180,7 +181,7 @@ pub fn should_include_iface(name: &str, include_globs: &[String], exclude_globs:
     if !include_globs.is_empty() {
         return include_globs.iter().any(|pat| glob_match(pat, name));
     }
-    name != "lo"
+    name != "lo" && !name.starts_with("veth")
 }
 
 /// Compute per-interface rates (`rx_bps`, `tx_bps`, `rx_pps`, `tx_pps`) from two raw snapshots.

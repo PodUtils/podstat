@@ -80,9 +80,28 @@ pub(crate) fn netlink_dump(msg_type: u16, req_body: &[u8]) -> io::Result<Vec<(u1
         return Err(io::Error::last_os_error());
     }
 
+    const MAX_RECV_BUF: usize = 1024 * 1024;
     let mut out = Vec::new();
     let mut buf = vec![0u8; 32768];
     loop {
+        // Peek full datagram size so large netlink dumps do not truncate NLMSG_DONE.
+        // SAFETY: Zero-length peek with MSG_PEEK | MSG_TRUNC does not write into `buf`.
+        let peek = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), 0, libc::MSG_PEEK | libc::MSG_TRUNC) };
+        if peek < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if peek == 0 {
+            break;
+        }
+        let needed = (peek as usize).min(MAX_RECV_BUF);
+        if needed > buf.len() {
+            buf.resize(needed, 0);
+        }
+
         // SAFETY: Receiving into valid mutable buffer `buf`.
         let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
         if n < 0 {
@@ -98,11 +117,11 @@ pub(crate) fn netlink_dump(msg_type: u16, req_body: &[u8]) -> io::Result<Vec<(u1
         }
         let mut off = 0usize;
         let mut done = false;
-        while off + 16 <= n {
+        while n.saturating_sub(off) >= 16 {
             let nl_len = read_u32_ne(&buf, off).unwrap_or(0) as usize;
             let nl_type = read_u16_ne(&buf, off + 4).unwrap_or(0);
             let nl_flags = read_u16_ne(&buf, off + 6).unwrap_or(0);
-            if nl_len < 16 || off + nl_len > n {
+            if nl_len < 16 || nl_len > n - off {
                 break;
             }
             let msg = &buf[off..off + nl_len];
@@ -114,7 +133,7 @@ pub(crate) fn netlink_dump(msg_type: u16, req_body: &[u8]) -> io::Result<Vec<(u1
                 if let Some(code) = read_i32_ne(msg, 16)
                     && code != 0
                 {
-                    return Err(io::Error::from_raw_os_error(-code));
+                    return Err(io::Error::from_raw_os_error(code.saturating_neg()));
                 }
             } else if nl_type != NLMSG_NOOP {
                 out.push((nl_type, msg[16..].to_vec()));
@@ -123,7 +142,7 @@ pub(crate) fn netlink_dump(msg_type: u16, req_body: &[u8]) -> io::Result<Vec<(u1
                 done = true;
             }
             let step = align4(nl_len);
-            if step == 0 {
+            if step == 0 || step > n - off {
                 break;
             }
             off += step;

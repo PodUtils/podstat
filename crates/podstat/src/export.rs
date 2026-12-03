@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: 0BSD
-//! Pure Prometheus OpenMetrics text renderer for host telemetry snapshots.
+//! Pure Prometheus text exposition renderer for host telemetry snapshots.
 
 use podstat_schema::telemetry::{PsiMetric, TelemetryFrame};
 use podstat_store::Store;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-/// Render a `TelemetryFrame` and optional persisted store counters as OpenMetrics text.
+/// Render a `TelemetryFrame` and optional persisted store state as Prometheus text.
 pub fn render_openmetrics(frame: &TelemetryFrame, store: Option<&Store>) -> String {
     let mut out = String::with_capacity(4_096);
 
@@ -21,7 +21,6 @@ pub fn render_openmetrics(frame: &TelemetryFrame, store: Option<&Store>) -> Stri
     render_disk_and_mount_metrics(&mut out, frame);
     render_health_and_canary_metrics(&mut out, frame, store);
 
-    out.push_str("# EOF\n");
     out
 }
 
@@ -163,11 +162,13 @@ fn render_health_and_canary_metrics(out: &mut String, frame: &TelemetryFrame, st
         }
     }
 
-    out.push_str("# HELP podstat_kmsg_events_total Matched kernel watchdog events by kind.\n");
-    out.push_str("# TYPE podstat_kmsg_events_total counter\n");
-    for (kind, count) in &kmsg_counts {
-        let k = escape_label(kind);
-        let _ = writeln!(out, "podstat_kmsg_events_total{{kind=\"{k}\"}} {count}");
+    if !kmsg_counts.is_empty() {
+        out.push_str("# HELP podstat_kmsg_events_total Matched kernel watchdog events by kind.\n");
+        out.push_str("# TYPE podstat_kmsg_events_total counter\n");
+        for (kind, count) in &kmsg_counts {
+            let k = escape_label(kind);
+            let _ = writeln!(out, "podstat_kmsg_events_total{{kind=\"{k}\"}} {count}");
+        }
     }
 
     let canary_ratio = frame.canary.as_ref().map(|c| c.canary_ratio).or_else(|| {
@@ -179,7 +180,23 @@ fn render_health_and_canary_metrics(out: &mut String, frame: &TelemetryFrame, st
         let _ = writeln!(out, "podstat_canary_ratio {:.4}", finite_or_zero(ratio));
     }
 
-    let degraded = i32::from(frame.health.degraded || frame.health.active_alerts.iter().any(|a| a.active));
+    let mut active_alert_keys: BTreeSet<String> =
+        frame.health.active_alerts.iter().filter(|a| a.active).map(|a| a.key.clone()).collect();
+    if let Some(st) = store
+        && let Ok(db_alerts) = st.query_alerts()
+    {
+        for alert in db_alerts {
+            if alert.active {
+                active_alert_keys.insert(alert.key);
+            }
+        }
+    }
+    let active_count = active_alert_keys.len();
+    out.push_str("# HELP podstat_active_alerts Count of active host alerts.\n");
+    out.push_str("# TYPE podstat_active_alerts gauge\n");
+    let _ = writeln!(out, "podstat_active_alerts {active_count}");
+
+    let degraded = i32::from(frame.health.degraded || active_count > 0);
     out.push_str("# HELP podstat_degraded Host health degradation flag (1 when degraded, 0 when healthy).\n");
     out.push_str("# TYPE podstat_degraded gauge\n");
     let _ = writeln!(out, "podstat_degraded {degraded}");

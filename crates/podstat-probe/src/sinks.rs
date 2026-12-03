@@ -2,13 +2,21 @@
 //! Outbound alert sinks: webhook, GitHub Issues open/close, and SMTP email.
 
 use crate::config::{AlertSinksConfig, GitHubIssueSinkConfig, WebhookSinkConfig};
-use crate::http_probe::HttpClient;
+use crate::http_probe::{HttpClient, redact_url};
 use crate::smtp::send_smtp_mail_with_env;
 use podstat_schema::prober::AlertTransition;
 use serde_json::json;
 use std::time::Duration;
 
 const SINK_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SMTP_SUBJECT_CHARS: usize = 200;
+
+/// Outcome of delivering one alert transition across all configured sinks.
+pub(crate) struct DeliveryOutcome {
+    pub external_ref: Option<String>,
+    pub github_close_ok: bool,
+    pub errors: Vec<String>,
+}
 
 /// Delivers one alert transition to all configured sinks.
 ///
@@ -31,8 +39,8 @@ pub async fn deliver_transition_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let (ext_ref, errors) = deliver_transition_detailed(transition, sinks, http, env_get).await;
-    if errors.is_empty() { Ok(ext_ref) } else { Err(errors) }
+    let outcome = deliver_transition_detailed(transition, sinks, http, env_get).await;
+    if outcome.errors.is_empty() { Ok(outcome.external_ref) } else { Err(outcome.errors) }
 }
 
 /// Delivers to all sinks, preserving any returned `external_ref` even if another sink fails.
@@ -41,11 +49,12 @@ pub(crate) async fn deliver_transition_detailed<F>(
     sinks: &AlertSinksConfig,
     http: &HttpClient,
     env_get: &F,
-) -> (Option<String>, Vec<String>)
+) -> DeliveryOutcome
 where
     F: Fn(&str) -> Option<String>,
 {
     let mut external_ref: Option<String> = None;
+    let mut github_close_ok = true;
     let mut errors: Vec<String> = Vec::new();
 
     for webhook in &sinks.webhooks {
@@ -62,27 +71,27 @@ where
                 }
             }
             Ok(None) => {}
-            Err(err) => errors.push(err),
+            Err(err) => {
+                if !transition.opened {
+                    github_close_ok = false;
+                }
+                errors.push(err);
+            }
         }
     }
 
+    let mail_subject = sanitize_smtp_subject(&transition.summary);
     let mail_body = format_email_body(transition);
     for smtp_cfg in &sinks.smtp {
-        if let Err(err) = send_smtp_mail_with_env(
-            smtp_cfg,
-            &transition.summary,
-            &mail_body,
-            http.tls_context(),
-            SINK_TIMEOUT,
-            env_get,
-        )
-        .await
+        if let Err(err) =
+            send_smtp_mail_with_env(smtp_cfg, &mail_subject, &mail_body, http.tls_context(), SINK_TIMEOUT, env_get)
+                .await
         {
             errors.push(err);
         }
     }
 
-    (external_ref, errors)
+    DeliveryOutcome { external_ref, github_close_ok, errors }
 }
 
 async fn deliver_webhook(
@@ -90,14 +99,15 @@ async fn deliver_webhook(
     cfg: &WebhookSinkConfig,
     http: &HttpClient,
 ) -> Result<(), String> {
+    let safe_url = redact_url(&cfg.url);
     let payload = serde_json::to_value(transition).map_err(|e| format!("webhook serialize failed: {e}"))?;
     let headers: Vec<(String, String)> = cfg.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     let (status, _) = http
         .send_json("POST", &cfg.url, &headers, &payload, SINK_TIMEOUT)
         .await
-        .map_err(|e| format!("webhook {}: {e}", cfg.url))?;
+        .map_err(|e| format!("webhook {safe_url}: {e}"))?;
     if !(200..300).contains(&status) {
-        return Err(format!("webhook {}: HTTP {status}", cfg.url));
+        return Err(format!("webhook {safe_url}: HTTP {status}"));
     }
     Ok(())
 }
@@ -111,9 +121,27 @@ async fn deliver_github_issue<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    validate_github_repo(&cfg.repo)?;
+
+    let close_number = if !transition.opened {
+        let Some(ext_ref) = transition.external_ref.as_deref() else {
+            return Ok(None);
+        };
+        let Some(number) = parse_github_ref(ext_ref, &cfg.repo) else {
+            return Ok(None);
+        };
+        Some(number)
+    } else {
+        None
+    };
+
     let token = env_get(&cfg.token_env)
+        .map(|v| v.trim_matches(['\r', '\n']).to_string())
         .filter(|v| !v.is_empty())
         .ok_or_else(|| format!("github sink {}: env var {} is not set", cfg.repo, cfg.token_env))?;
+    if token.bytes().any(|b| b.is_ascii_control()) {
+        return Err(format!("github sink {}: env var {} contains control characters", cfg.repo, cfg.token_env));
+    }
 
     let base = cfg.api_base.trim_end_matches('/');
     let headers = vec![
@@ -145,10 +173,7 @@ where
         return Ok(Some(format!("github:{}#{number}", cfg.repo)));
     }
 
-    let Some(ext_ref) = transition.external_ref.as_deref() else {
-        return Ok(None);
-    };
-    let Some(number) = parse_github_ref(ext_ref, &cfg.repo) else {
+    let Some(number) = close_number else {
         return Ok(None);
     };
 
@@ -175,6 +200,34 @@ where
     }
 
     Ok(None)
+}
+
+/// Validates that `repo` matches `owner/name` with safe ASCII path segments.
+pub(crate) fn validate_github_repo(repo: &str) -> Result<(), String> {
+    let mut parts = repo.split('/');
+    let Some(owner) = parts.next() else {
+        return Err(format!("github sink invalid repo {repo:?}: expected owner/name"));
+    };
+    let Some(name) = parts.next() else {
+        return Err(format!("github sink invalid repo {repo:?}: expected owner/name"));
+    };
+    if parts.next().is_some() || !is_valid_repo_segment(owner) || !is_valid_repo_segment(name) {
+        return Err(format!("github sink invalid repo {repo:?}: expected owner/name"));
+    }
+    Ok(())
+}
+
+fn is_valid_repo_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Replaces line breaks and ASCII control characters in an email subject and caps length.
+pub(crate) fn sanitize_smtp_subject(raw: &str) -> String {
+    let cleaned: String = raw.chars().map(|c| if c.is_ascii_control() { ' ' } else { c }).collect();
+    cleaned.trim().chars().take(MAX_SMTP_SUBJECT_CHARS).collect::<String>().trim_end().to_string()
 }
 
 /// Parses `"github:owner/repo#N"` and returns `Some(N)` when the repository matches `repo`.

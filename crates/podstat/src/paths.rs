@@ -85,8 +85,8 @@ impl DaemonConfig {
             Self::default()
         };
 
-        if args.config.is_none() || args.interval != DEFAULT_INTERVAL_S {
-            cfg.interval_s = args.interval;
+        if let Some(interval) = args.interval {
+            cfg.interval_s = interval;
         }
         cfg.interval_s = cfg.interval_s.max(1);
         cfg.flush_interval_s = cfg.flush_interval_s.max(cfg.interval_s);
@@ -159,24 +159,40 @@ pub fn detect_hostname() -> String {
     "unknown".to_string()
 }
 
-/// Resolve the SQLite database path with privilege-aware zero-config defaults.
+/// Resolve the SQLite database path for read-only commands without mutating the filesystem.
+pub fn resolve_db_path_for_read(explicit: Option<&Path>) -> PathBuf {
+    let sys_db = Path::new(SYSTEM_DB_DIR).join(DB_FILE_NAME);
+    let system_readable = cfg!(unix) && file_readable(&sys_db);
+    resolve_db_path_for_read_with(explicit, system_readable, |key| std::env::var_os(key).map(PathBuf::from))
+}
+
+/// Pure testable helper for read-only database path resolution.
+pub fn resolve_db_path_for_read_with<F>(explicit: Option<&Path>, system_db_readable: bool, env_path: F) -> PathBuf
+where
+    F: FnMut(&str) -> Option<PathBuf>,
+{
+    if let Some(path) = explicit {
+        return path.to_path_buf();
+    }
+    if system_db_readable {
+        return PathBuf::from(SYSTEM_DB_DIR).join(DB_FILE_NAME);
+    }
+    user_state_db_path(env_path)
+}
+
+/// Resolve the SQLite database path for write commands with privilege-aware zero-config defaults.
 pub fn resolve_db_path(explicit: Option<&Path>) -> PathBuf {
     #[cfg(unix)]
     let is_root = pod_core::files::euid() == 0;
     #[cfg(not(unix))]
     let is_root = false;
 
-    let var_lib_writable = cfg!(unix) && dir_writable(Path::new(SYSTEM_DB_DIR));
+    let var_lib_writable = dir_writable_non_mutating(Path::new(SYSTEM_DB_DIR));
     resolve_db_path_with(explicit, is_root, var_lib_writable, |key| std::env::var_os(key).map(PathBuf::from))
 }
 
 /// Pure testable helper for privilege-aware database path resolution.
-pub fn resolve_db_path_with<F>(
-    explicit: Option<&Path>,
-    is_root: bool,
-    var_lib_writable: bool,
-    mut env_path: F,
-) -> PathBuf
+pub fn resolve_db_path_with<F>(explicit: Option<&Path>, is_root: bool, var_lib_writable: bool, env_path: F) -> PathBuf
 where
     F: FnMut(&str) -> Option<PathBuf>,
 {
@@ -186,6 +202,13 @@ where
     if is_root || var_lib_writable {
         return PathBuf::from(SYSTEM_DB_DIR).join(DB_FILE_NAME);
     }
+    user_state_db_path(env_path)
+}
+
+fn user_state_db_path<F>(mut env_path: F) -> PathBuf
+where
+    F: FnMut(&str) -> Option<PathBuf>,
+{
     if let Some(xdg) = env_path("XDG_STATE_HOME").filter(|p| !p.as_os_str().is_empty()) {
         return xdg.join("podstat").join(DB_FILE_NAME);
     }
@@ -195,18 +218,58 @@ where
     std::env::temp_dir().join("podstat").join(DB_FILE_NAME)
 }
 
-fn dir_writable(dir: &Path) -> bool {
-    if !dir.is_dir() {
+fn file_readable(path: &Path) -> bool {
+    path.is_file() && std::fs::File::open(path).is_ok()
+}
+
+#[cfg(unix)]
+fn dir_writable_non_mutating(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
         return false;
     }
-    let probe = dir.join(format!(".podstat-write-probe-{}", std::process::id()));
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
+    let euid = pod_core::files::euid();
+    if euid == 0 {
+        return true;
     }
+    let mode = meta.mode();
+    if meta.uid() == euid {
+        return (mode & 0o300) == 0o300;
+    }
+    if (mode & 0o030) == 0o030 && current_gids().contains(&meta.gid()) {
+        return true;
+    }
+    (mode & 0o003) == 0o003
+}
+
+#[cfg(unix)]
+fn current_gids() -> Vec<u32> {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
+        return Vec::new();
+    };
+    let mut gids = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Gid:")
+            && let Some(egid) = rest.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok())
+        {
+            gids.push(egid);
+        } else if let Some(rest) = line.strip_prefix("Groups:") {
+            for tok in rest.split_whitespace() {
+                if let Ok(g) = tok.parse::<u32>() {
+                    gids.push(g);
+                }
+            }
+        }
+    }
+    gids
+}
+
+#[cfg(not(unix))]
+fn dir_writable_non_mutating(_dir: &Path) -> bool {
+    false
 }
 
 /// Write `body` atomically to `path`, creating missing parent directories first.

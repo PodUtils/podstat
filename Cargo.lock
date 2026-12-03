@@ -1094,6 +1094,7 @@ dependencies = [
 name = "podstat-store"
 version = "0.1.0-beta.1"
 dependencies = [
+ "libc",
  "podstat-core",
  "podstat-schema",
  "rusqlite",

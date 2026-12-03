@@ -3,7 +3,6 @@
 
 use podstat_schema::hostinfo::BlockDeviceInfo;
 use podstat_schema::telemetry::MountSample;
-#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
@@ -83,7 +82,7 @@ pub fn parse_proc_mounts(text: &str) -> Vec<RawMount> {
 
 /// Return true if a filesystem represents real or pool storage rather than a kernel pseudo-FS.
 pub fn is_real_filesystem(fs_type: &str, mountpoint: &str) -> bool {
-    const PSEUDO: &[&str] = &[
+    const EXCLUDED_FS: &[&str] = &[
         "proc",
         "sysfs",
         "devtmpfs",
@@ -103,23 +102,69 @@ pub fn is_real_filesystem(fs_type: &str, mountpoint: &str) -> bool {
         "nsfs",
         "efivarfs",
         "bpf",
+        "tmpfs",
         "ramfs",
         "squashfs",
         "binfmt_misc",
         "selinuxfs",
         "fuse.portal",
         "fuse.gvfsd-fuse",
+        "fuse.lxcfs",
+        "overlay",
+        "overlayfs",
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb3",
+        "sshfs",
+        "fuse.sshfs",
     ];
-    if PSEUDO.contains(&fs_type) {
+    const EXCLUDED_PREFIXES: &[&str] = &[
+        "/proc/",
+        "/sys/",
+        "/dev/",
+        "/run/docker/",
+        "/var/lib/docker/overlay2/",
+        "/var/lib/containers/storage/overlay/",
+    ];
+    if EXCLUDED_FS.contains(&fs_type) {
         return false;
     }
-    if fs_type == "tmpfs" {
-        return mountpoint == "/data"
-            || mountpoint.starts_with("/data/")
-            || mountpoint.starts_with("/mnt/")
-            || mountpoint.starts_with("/srv/");
+    if matches!(mountpoint, "/proc" | "/sys" | "/dev") || EXCLUDED_PREFIXES.iter().any(|p| mountpoint.starts_with(p)) {
+        return false;
     }
     true
+}
+
+/// Filter out pseudo/network/overlay mounts and deduplicate non-pool bind mounts by `(device, fs_type)`.
+pub fn filter_and_dedup_mounts(raw: Vec<RawMount>) -> Vec<RawMount> {
+    let mut by_mp: BTreeMap<String, RawMount> = BTreeMap::new();
+    for m in raw {
+        if is_real_filesystem(&m.fs_type, &m.mountpoint) {
+            by_mp.insert(m.mountpoint.clone(), m);
+        }
+    }
+
+    let mut pools: Vec<RawMount> = Vec::new();
+    let mut by_dev_fs: BTreeMap<(String, String), RawMount> = BTreeMap::new();
+    for m in by_mp.into_values() {
+        if is_pool_mount(&m.fs_type, &m.mountpoint) {
+            pools.push(m);
+            continue;
+        }
+        let key = (m.device.clone(), m.fs_type.clone());
+        match by_dev_fs.get(&key) {
+            Some(existing) if existing.mountpoint.len() <= m.mountpoint.len() => {}
+            _ => {
+                by_dev_fs.insert(key, m);
+            }
+        }
+    }
+
+    let mut out: Vec<RawMount> = by_dev_fs.into_values().collect();
+    out.extend(pools);
+    out.sort_by(|a, b| a.mountpoint.cmp(&b.mountpoint));
+    out
 }
 
 /// Detect btrfs, ZFS, Incus, LXD, or Docker storage pool mounts.
@@ -171,11 +216,6 @@ pub fn classify_transport(name: &str, sysfs_path: Option<&str>) -> &'static str 
 
 #[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_cast)]
-fn ulong_to_u64(v: libc::c_ulong) -> u64 {
-    v as u64
-}
-
-#[cfg(target_os = "linux")]
 fn statvfs_mount(mount: &RawMount) -> Option<MountSample> {
     let c_path = CString::new(mount.mountpoint.as_str()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -185,12 +225,12 @@ fn statvfs_mount(mount: &RawMount) -> Option<MountSample> {
         return None;
     }
     let frsize = {
-        let f = ulong_to_u64(st.f_frsize);
-        if f > 0 { f } else { ulong_to_u64(st.f_bsize) }
+        let f = st.f_frsize as u64;
+        if f > 0 { f } else { st.f_bsize as u64 }
     };
-    let total_bytes = ulong_to_u64(st.f_blocks).saturating_mul(frsize);
-    let bfree_bytes = ulong_to_u64(st.f_bfree).saturating_mul(frsize);
-    let avail_bytes = ulong_to_u64(st.f_bavail).saturating_mul(frsize);
+    let total_bytes = (st.f_blocks as u64).saturating_mul(frsize);
+    let bfree_bytes = (st.f_bfree as u64).saturating_mul(frsize);
+    let avail_bytes = (st.f_bavail as u64).saturating_mul(frsize);
     let used_bytes = total_bytes.saturating_sub(bfree_bytes);
     let used_pct =
         if total_bytes > 0 { ((used_bytes as f64) * 100.0 / (total_bytes as f64)).clamp(0.0, 100.0) } else { 0.0 };
@@ -201,8 +241,8 @@ fn statvfs_mount(mount: &RawMount) -> Option<MountSample> {
         total_bytes,
         avail_bytes,
         used_pct,
-        total_inodes: ulong_to_u64(st.f_files),
-        avail_inodes: ulong_to_u64(st.f_favail),
+        total_inodes: st.f_files as u64,
+        avail_inodes: st.f_favail as u64,
         is_pool: is_pool_mount(&mount.fs_type, &mount.mountpoint),
     })
 }
@@ -217,13 +257,7 @@ pub fn collect_mounts() -> Vec<MountSample> {
     } else {
         return Vec::new();
     };
-    let mut by_mp: BTreeMap<String, RawMount> = BTreeMap::new();
-    for m in raw {
-        if is_real_filesystem(&m.fs_type, &m.mountpoint) {
-            by_mp.insert(m.mountpoint.clone(), m);
-        }
-    }
-    by_mp.values().filter_map(statvfs_mount).collect()
+    filter_and_dedup_mounts(raw).iter().filter_map(statvfs_mount).collect()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -343,15 +377,54 @@ mod tests {
 40 28 8:16 / /mnt/my\\040data rw - xfs /dev/sdb rw
 41 28 0:25 / /run rw - tmpfs tmpfs rw
 42 28 0:26 / /data/scratch rw - tmpfs tmpfs rw
+43 28 0:27 / /proc/cpuinfo rw - fuse.lxcfs lxcfs rw
+44 28 0:28 / /var/lib/docker/overlay2/abc/merged rw - overlay overlay rw
+45 28 0:29 / /dev/.incus-mounts rw - ext4 /dev/vda1 rw
+46 28 0:31 / /mnt/shared rw - nfs4 10.0.0.1:/export rw
 ";
         let mounts = parse_mountinfo(fixture);
-        assert_eq!(mounts.len(), 6);
+        assert_eq!(mounts.len(), 10);
         assert_eq!(mounts[3].mountpoint, "/mnt/my data");
         assert!(!is_real_filesystem(&mounts[0].fs_type, &mounts[0].mountpoint));
         assert!(is_real_filesystem(&mounts[1].fs_type, &mounts[1].mountpoint));
         assert!(is_pool_mount(&mounts[2].fs_type, &mounts[2].mountpoint));
         assert!(!is_real_filesystem(&mounts[4].fs_type, &mounts[4].mountpoint));
-        assert!(is_real_filesystem(&mounts[5].fs_type, &mounts[5].mountpoint));
+        assert!(!is_real_filesystem(&mounts[5].fs_type, &mounts[5].mountpoint));
+        assert!(!is_real_filesystem(&mounts[6].fs_type, &mounts[6].mountpoint));
+        assert!(!is_real_filesystem(&mounts[7].fs_type, &mounts[7].mountpoint));
+        assert!(!is_real_filesystem(&mounts[8].fs_type, &mounts[8].mountpoint));
+        assert!(!is_real_filesystem(&mounts[9].fs_type, &mounts[9].mountpoint));
+        assert!(!is_real_filesystem("nfs", "/mnt/nfs"));
+        assert!(!is_real_filesystem("squashfs", "/snap/core/1"));
+        assert!(!is_real_filesystem("ext4", "/run/docker/netns/default"));
+        assert!(!is_real_filesystem("ext4", "/var/lib/containers/storage/overlay/abc"));
+    }
+
+    #[test]
+    fn bind_mount_dedup_keeps_shortest_and_preserves_pools() {
+        let raw = vec![
+            RawMount {
+                device: "/dev/nvme0n1p2".into(),
+                mountpoint: "/var/backups/root-bind".into(),
+                fs_type: "ext4".into(),
+            },
+            RawMount { device: "/dev/nvme0n1p2".into(), mountpoint: "/".into(), fs_type: "ext4".into() },
+            RawMount {
+                device: "/dev/nvme1n1".into(),
+                mountpoint: "/var/lib/incus/storage-pools/default".into(),
+                fs_type: "btrfs".into(),
+            },
+            RawMount {
+                device: "/dev/nvme1n1".into(),
+                mountpoint: "/var/lib/incus/storage-pools/fast".into(),
+                fs_type: "btrfs".into(),
+            },
+            RawMount { device: "lxcfs".into(), mountpoint: "/proc/meminfo".into(), fs_type: "fuse.lxcfs".into() },
+            RawMount { device: "tmpfs".into(), mountpoint: "/tmp".into(), fs_type: "tmpfs".into() },
+        ];
+        let deduped = filter_and_dedup_mounts(raw);
+        let paths: Vec<&str> = deduped.iter().map(|m| m.mountpoint.as_str()).collect();
+        assert_eq!(paths, vec!["/", "/var/lib/incus/storage-pools/default", "/var/lib/incus/storage-pools/fast"]);
     }
 
     #[test]

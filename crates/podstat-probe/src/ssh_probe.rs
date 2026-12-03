@@ -19,6 +19,20 @@ pub async fn probe_podssh_target(
     default_timeout_ms: u64,
     now_s: i64,
 ) -> TargetProbeResult {
+    let host = target.host.trim();
+    if host.is_empty() || host.starts_with('-') {
+        return TargetProbeResult {
+            target: target.name.clone(),
+            kind: "podssh".to_string(),
+            vantage: vantage.to_string(),
+            ok: false,
+            rtt_ms: 0,
+            status_code: None,
+            error: Some("invalid podssh host: must be non-empty and must not start with '-'".to_string()),
+            ts_s: now_s,
+        };
+    }
+
     let timeout_ms = target.timeout_ms.unwrap_or(default_timeout_ms).max(1);
     let timeout = Duration::from_millis(timeout_ms);
     let binary = target.effective_binary();
@@ -117,7 +131,7 @@ fn build_args(target: &PodsshTargetConfig) -> Vec<String> {
         args.push("-p".to_string());
         args.push(port.to_string());
     }
-    args.push(target.host.clone());
+    args.push(target.host.trim().to_string());
     args.push("true".to_string());
     args
 }

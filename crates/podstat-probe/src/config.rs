@@ -17,6 +17,7 @@ const DEFAULT_HEARTBEAT_INTERVAL_S: u64 = 60;
 const DEFAULT_HEARTBEAT_INTERVAL_MULT: u64 = 2;
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 const DEFAULT_SMTP_PORT: u16 = 587;
+const MAX_TEMP_ATTEMPTS: usize = 32;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -293,13 +294,14 @@ impl ProbeStateFile {
 
         let payload = serde_json::to_vec_pretty(self).map_err(|e| format!("serialize probe state failed: {e}"))?;
 
-        let tmp_path = temp_path_for(path);
+        let (tmp_path, mut file) =
+            create_unique_temp_file(path).map_err(|e| format!("create temp state for {}: {e}", path.display()))?;
         let write_result = (|| -> std::io::Result<()> {
-            let mut file = std::fs::File::create(&tmp_path)?;
             file.write_all(&payload)?;
             file.sync_all()?;
             Ok(())
         })();
+        drop(file);
 
         if let Err(e) = write_result {
             let _ = std::fs::remove_file(&tmp_path);
@@ -315,11 +317,37 @@ impl ProbeStateFile {
     }
 }
 
+fn create_unique_temp_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut last_err = None;
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let tmp_path = temp_path_for(path);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not create unique temp state file")
+    }))
+}
+
 fn temp_path_for(path: &Path) -> PathBuf {
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
+    let nanos =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("probe-state.json");
-    let tmp_name = format!(".{name}.tmp.{pid}.{seq}");
+    let tmp_name = format!(".{name}.tmp.{pid}.{nanos}.{seq}");
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
         _ => PathBuf::from(tmp_name),

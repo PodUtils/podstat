@@ -8,7 +8,7 @@ rollup store, daemon, CLI, and release verification entries for `podstat`.
 **Milestone:** M3
 **Priority:** P1
 **Effort:** M
-**Status:** open
+**Status:** done
 
 ## Problem
 
@@ -79,6 +79,10 @@ cargo test --workspace --all-features -- sysinfo
 
 `T-001` is done.
 
+## Done
+
+2026-12-03. Implemented `podstat-sysinfo` (`crates/podstat-sysinfo/src/`) with dynamic-buffer Netlink `RTM_GETLINK`/`RTM_GETADDR`/`RTM_GETROUTE` plus `/proc/net/*` fallbacks, `/proc/stat`, `/proc/schedstat` v15-v17, PSI, cgroup throttling, 14/18/20-field `/proc/diskstats` with whole-disk sysfs filtering, `statvfs` mount/pool discovery, unmounted block devices, `/proc/meminfo`+`/proc/vmstat`+zswap, non-blocking 8 KiB `/dev/kmsg` watchdog, and structured `collect_host_info`. Verified with `cargo test --locked -p podstat-sysinfo --all-features` (28/28 passed) and live Debian 13 host checks on 1v1g, 2v4g, and 8v32g VPSes.
+
 # T-005: Noisy-neighbor low-IPC, memory-latency, and fsync canary with podstat bench (GitHub #3)
 
 **Source:** GitHub #3
@@ -86,7 +90,7 @@ cargo test --workspace --all-features -- sysinfo
 **Milestone:** M3
 **Priority:** P2
 **Effort:** M
-**Status:** open
+**Status:** done
 
 ## Problem
 
@@ -136,6 +140,10 @@ cargo test --workspace --all-features -- bench
 
 `T-001` is done.
 
+## Done
+
+2026-12-03. Implemented `podstat-bench` (`crates/podstat-bench/src/`) with serial Xorshift64*/branch IPC kernel pairing `CLOCK_MONOTONIC` and `CLOCK_THREAD_CPUTIME_ID` + `/proc/self/schedstat` `run_delay`, barrier-synchronized multi-thread scaling, 64-byte Sattolo pointer-chasing ring with THP `madvise`, exclusive `O_EXCL`/`O_NOFOLLOW` 4 KiB `O_DIRECT` + `fdatasync` probe with `tmpfs` warning and in-place buffered fallback, monotonic `IdleCanaryGate` (`< 20%` CPU, `<= 50 ms` cap), and baseline comparison. Verified with `cargo test --locked -p podstat-bench --all-features` (16/16 passed) and live `CPUQuota=25%` noisy-neighbor detection (`canary_ratio = 0.44`, `degraded = true`) at `0%` steal on a 1v1g VPS.
+
 # T-006: Bounded SQLite WAL rollup store, streaming quantiles, vnstat importer, daemon, and CLI (GitHub #3)
 
 **Source:** GitHub #3
@@ -143,7 +151,7 @@ cargo test --workspace --all-features -- bench
 **Milestone:** M3
 **Priority:** P2
 **Effort:** L
-**Status:** open
+**Status:** done
 
 ## Problem
 
@@ -196,6 +204,10 @@ cargo test --workspace --all-features -- cli
 
 `T-002`, `T-003`, `T-004`, and `T-005` are done.
 
+## Done
+
+2026-12-03. Implemented `podstat-store` (`crates/podstat-store/src/`, bundled SQLite WAL with `busy_timeout`-first PRAGMAs, `open_read_only`, `STRICT`/`WITHOUT ROWID` tables, `libc::statvfs` disk-full write-pause guard, retention pruning, 0-byte WAL truncation, and `vnstat` v2 DB import) and `podstat` (`crates/podstat/src/`, `podstat`/`podstatd` multicall, monotonic daemon loop with pluggable `TelemetrySink`s, `SmallRing`+`DdSketch` rollups, batched alert writes, `pod-control` snapshot socket, Prometheus text export, `pod-unit` service install, and full `vnstat`/`sysstat`-grade CLI with `--json`). Verified with `cargo test --locked -p podstat-store --all-features` (11/11 passed, including 1-year simulated DB `< 20 MiB`) and `cargo test --locked -p podstat --all-features` (13/13 passed).
+
 # T-007: Hostile-host verification, real-VPS battle-hardening, blind QA, and v0.1.0-beta.1 release (GitHub #3)
 
 **Source:** GitHub #3
@@ -203,7 +215,7 @@ cargo test --workspace --all-features -- cli
 **Milestone:** M4
 **Priority:** P2
 **Effort:** M
-**Status:** open
+**Status:** done
 
 ## Problem
 
@@ -250,3 +262,7 @@ cargo todo check
 ## Start condition
 
 `T-006` is done.
+
+## Done
+
+2026-12-03. Completed deep security and quality review (fixed all P0 and P1 findings), verified static `x86_64` (5.2 MiB) and `aarch64` (4.7 MiB) musl binaries (`check-static.sh`, `qemu-aarch64-static`, `mandoc`/`groff`), passed all 5 `podlab` hostile-host profiles (`nonroot-nocaps`, `noexec-tmp`, `noexec-home`, `ro-etc-ssl`, `small-tmp`), passed offline POSIX installer blind QA, passed live Debian 13 fleet VPS checks (`4.4-7.7 MiB` RSS, `~0.06%` CPU at 10 s interval, 0-byte WAL on shutdown, cgroup `CPUQuota=25%` noisy-neighbor detection at `0%` steal, live `/dev/kmsg` injection of soft lockup/hrtimer/OOM with concurrent unprivileged read-only DB access), and prepared `docs/releases/v0.1.0-beta.1.md`. Verified `cargo test --locked --workspace --all-features` (113/113 passed) and `cargo todo check`.

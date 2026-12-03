@@ -225,6 +225,9 @@ impl DdSketch {
         {
             return Err("ddsketch contains invalid summary floats".to_string());
         }
+        if count > 0 && min > max {
+            return Err("ddsketch min exceeds max".to_string());
+        }
 
         let mut bins = Vec::with_capacity(num_bins);
         let mut prev_key: Option<i16> = None;

@@ -71,6 +71,7 @@ pub fn counter_delta(old: u64, new: u64, dt_s: f64, max_rate_bps: Option<u64>, r
 #[derive(Debug, Clone)]
 struct StoredIface {
     ts_ms: i64,
+    last_seen_s: f64,
     boot_time_s: Option<i64>,
     counters: NetRawCounters,
 }
@@ -104,6 +105,18 @@ impl CounterDeltaTracker {
     /// Removes all stored baselines for one consumer.
     pub fn reset_consumer(&mut self, consumer: &str) {
         self.consumers.remove(consumer);
+    }
+
+    /// Evicts tracked interface entries unseen for more than `max_age_s` seconds at `now_s`.
+    pub fn prune_stale(&mut self, max_age_s: f64, now_s: f64) {
+        if !max_age_s.is_finite() || max_age_s < 0.0 || !now_s.is_finite() {
+            return;
+        }
+        self.consumers.retain(|_, state| {
+            state.by_ifindex.retain(|_, stored| (now_s - stored.last_seen_s) <= max_age_s);
+            state.name_to_ifindex.retain(|_, ifindex| state.by_ifindex.contains_key(ifindex));
+            !state.by_ifindex.is_empty()
+        });
     }
 
     /// Records a raw counter sample for `consumer` and returns a delta when a baseline exists.
@@ -150,7 +163,10 @@ impl CounterDeltaTracker {
             let (rx_errors, r7) = counter_delta(prev.counters.rx_errors, raw.rx_errors, dt_s, max_rate_bps, rebooted);
             let (tx_errors, r8) = counter_delta(prev.counters.tx_errors, raw.tx_errors, dt_s, max_rate_bps, rebooted);
 
-            state.by_ifindex.insert(raw.ifindex, StoredIface { ts_ms, boot_time_s, counters: raw.clone() });
+            let last_seen_s = ts_ms as f64 / 1_000.0;
+            state
+                .by_ifindex
+                .insert(raw.ifindex, StoredIface { ts_ms, last_seen_s, boot_time_s, counters: raw.clone() });
 
             let (rx_bps, tx_bps, rx_pps, tx_pps) = if dt_s > 0.0 {
                 (rx_bytes as f64 / dt_s, tx_bytes as f64 / dt_s, rx_packets as f64 / dt_s, tx_packets as f64 / dt_s)
@@ -188,7 +204,8 @@ impl CounterDeltaTracker {
             false
         };
 
-        state.by_ifindex.insert(raw.ifindex, StoredIface { ts_ms, boot_time_s, counters: raw.clone() });
+        let last_seen_s = ts_ms as f64 / 1_000.0;
+        state.by_ifindex.insert(raw.ifindex, StoredIface { ts_ms, last_seen_s, boot_time_s, counters: raw.clone() });
         state.name_to_ifindex.insert(raw.name.clone(), raw.ifindex);
 
         if recreated {
@@ -341,5 +358,36 @@ mod tests {
         assert!(reboot.counter_reset);
         assert_eq!(reboot.rx_bytes, 300);
         assert_eq!(reboot.tx_bytes, 100);
+    }
+
+    #[test]
+    fn tracker_prunes_stale_interfaces_and_name_index() {
+        let mut tracker = CounterDeltaTracker::new();
+        assert!(tracker.update("daemon-5m", 10_000, Some(100), &sample(2, "eth0", 1_000, 500), None).is_none());
+        assert!(tracker.update("daemon-5m", 10_000, Some(100), &sample(50, "veth1a2b", 200, 100), None).is_none());
+        assert!(tracker.update("ephemeral", 10_000, Some(100), &sample(51, "veth3c4d", 200, 100), None).is_none());
+
+        // Refresh eth0 at t=100s while veth interfaces remain unseen since t=10s.
+        let eth_delta =
+            tracker.update("daemon-5m", 100_000, Some(100), &sample(2, "eth0", 2_000, 900), None).expect("eth0 delta");
+        assert_eq!(eth_delta.rx_bytes, 1_000);
+
+        // Non-finite or negative arguments fail safe without deleting state.
+        tracker.prune_stale(-1.0, 100.0);
+        tracker.prune_stale(f64::NAN, 100.0);
+        assert_eq!(tracker.consumer_count(), 2);
+
+        // Evict entries older than 60s at t=100s (veth age 90s > 60s; eth0 age 0s <= 60s).
+        tracker.prune_stale(60.0, 100.0);
+        assert_eq!(tracker.consumer_count(), 1);
+        let state = &tracker.consumers["daemon-5m"];
+        assert_eq!(state.by_ifindex.len(), 1);
+        assert_eq!(state.name_to_ifindex.len(), 1);
+        assert!(state.by_ifindex.contains_key(&2));
+        assert!(!state.by_ifindex.contains_key(&50));
+        assert!(!state.name_to_ifindex.contains_key("veth1a2b"));
+
+        // Re-adding a previously pruned name starts a fresh baseline (not a recreate marker).
+        assert!(tracker.update("daemon-5m", 110_000, Some(100), &sample(60, "veth1a2b", 10, 5), None).is_none());
     }
 }

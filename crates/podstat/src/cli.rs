@@ -105,8 +105,8 @@ pub struct DaemonArgs {
     pub config: Option<PathBuf>,
 
     /// Sampling interval in seconds.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    pub interval: u64,
+    #[arg(long, value_name = "SECS")]
+    pub interval: Option<u64>,
 
     /// Run one collection cycle and exit (for testing and cron).
     #[arg(long)]

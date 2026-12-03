@@ -50,6 +50,7 @@ pub fn import_vnstat_db(dest: &mut Store, vnstat_path: &Path) -> Result<ImportRe
     }
 
     let src = Connection::open_with_flags(vnstat_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    src.execute_batch("PRAGMA busy_timeout = 5000;")?;
     verify_vnstat_version(&src)?;
 
     let src_interfaces = read_vnstat_interfaces(&src)?;

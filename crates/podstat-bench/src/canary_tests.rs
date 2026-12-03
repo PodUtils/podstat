@@ -4,7 +4,6 @@
 use super::*;
 use crate::cpu_probe::{REGIME_IPC_OR_CLOCK_THROTTLING, classify_regime};
 use podstat_schema::bench::{FsyncProbe, MemLatencyProbe, SingleThreadProbe};
-use std::time::Duration;
 
 fn sample_report(
     ops_per_sec: f64,
@@ -75,6 +74,12 @@ fn idle_canary_gate_enforces_enabled_cpu_and_interval() {
     assert!(!gate.should_run(11_799, 5.0));
     assert!(gate.should_run(11_800, 5.0));
     assert!(!gate.should_run(11_800, 25.0));
+
+    // Backwards NTP wall-clock jump must not freeze periodic canaries.
+    let t0 = Instant::now();
+    gate.record_run_at(100_000, t0);
+    assert!(!gate.should_run_at(64_000, t0 + Duration::from_secs(1_799), 5.0));
+    assert!(gate.should_run_at(65_800, t0 + Duration::from_secs(1_800), 5.0));
 }
 
 #[test]
@@ -136,4 +141,20 @@ fn micro_canary_respects_50ms_budget() {
     assert_eq!(parsed.cpu_single.regime, report.cpu_single.regime);
     assert!((parsed.cpu_single.cpu_wall_ratio - report.cpu_single.cpu_wall_ratio).abs() < 1e-12);
     assert!((parsed.cpu_single.ops_per_sec - report.cpu_single.ops_per_sec).abs() < 1e-6);
+}
+
+#[test]
+fn micro_canary_skips_mem_and_fsync_when_budget_below_15ms() {
+    let opts = BenchOptions {
+        mode: BenchMode::MicroCanary,
+        scratch_dir: None,
+        include_mem: true,
+        include_fsync: true,
+        include_multi: false,
+        max_wall_ms: 14,
+    };
+    let cfg = IdleCanaryConfig::default();
+    let report = run_bench(&opts, None, &cfg);
+    assert!(report.memory.is_none(), "mem_probe must skip when remaining budget < 15 ms");
+    assert!(report.fsync.is_none(), "fsync_probe must skip when remaining budget < 15 ms");
 }

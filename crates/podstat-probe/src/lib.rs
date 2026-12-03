@@ -16,13 +16,15 @@ mod test_servers;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_audit;
+#[cfg(test)]
 mod tests_extra;
 
 pub use config::{
     AlertSinksConfig, GitHubIssueSinkConfig, HeartbeatTargetConfig, HttpsTargetConfig, PeerVantageConfig,
     PersistedNodeClock, PodsshTargetConfig, ProbeConfig, ProbeStateFile, SmtpSinkConfig, WebhookSinkConfig,
 };
-pub use http_probe::{HttpClient, probe_https_target};
+pub use http_probe::{HttpClient, probe_https_target, redact_url};
 pub use podstat_schema as schema;
 pub use runner::{run_probe_cycle, run_probe_cycle_with_env};
 pub use sinks::{deliver_transition, deliver_transition_with_env};

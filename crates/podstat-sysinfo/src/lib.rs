@@ -18,6 +18,7 @@ use podstat_schema::{CollectorStatus, SCHEMA_SNAPSHOT_V1};
 use std::collections::BTreeMap;
 
 const MAX_RECENT_KMSG: usize = 64;
+const KMSG_RECENT_WINDOW_S: i64 = 900;
 
 /// Stateful tick collector producing complete `TelemetryFrame` snapshots.
 pub struct LiveHostCollector {
@@ -98,7 +99,7 @@ impl LiveHostCollector {
             },
         );
         let mem_sample = self.collect_mem_tick(dt_s, &mut collectors);
-        let health = self.collect_kmsg_tick(&mut collectors);
+        let health = self.collect_kmsg_tick(ts_ms / 1_000, &mut collectors);
 
         TelemetryFrame {
             schema: SCHEMA_SNAPSHOT_V1.to_string(),
@@ -257,18 +258,23 @@ impl LiveHostCollector {
         }
     }
 
-    fn collect_kmsg_tick(&mut self, collectors: &mut BTreeMap<String, CollectorStatus>) -> HealthSummary {
-        let new_events = self.kmsg.poll();
+    fn ingest_kmsg_events(&mut self, new_events: Vec<KmsgEvent>, now_s: i64) {
         for ev in new_events {
             let key = ev.kind.as_str().to_string();
             *self.kmsg_counts.entry(key.clone()).or_insert(0) += 1;
             self.kmsg_last_ts_s.insert(key, ev.ts_unix_s);
             self.recent_kmsg.push(ev);
         }
+        self.recent_kmsg.retain(|ev| now_s.saturating_sub(ev.ts_unix_s) <= KMSG_RECENT_WINDOW_S);
         if self.recent_kmsg.len() > MAX_RECENT_KMSG {
             let excess = self.recent_kmsg.len() - MAX_RECENT_KMSG;
             self.recent_kmsg.drain(..excess);
         }
+    }
+
+    fn collect_kmsg_tick(&mut self, now_s: i64, collectors: &mut BTreeMap<String, CollectorStatus>) -> HealthSummary {
+        let new_events = self.kmsg.poll();
+        self.ingest_kmsg_events(new_events, now_s);
         if self.kmsg.is_available() {
             collectors.insert("kmsg".to_string(), CollectorStatus::Ok);
         } else {
@@ -334,5 +340,32 @@ mod tests {
         }
         let compact = compact_node_health(&frame);
         assert!(compact.steal_pct >= 0.0);
+    }
+
+    #[test]
+    fn kmsg_degraded_clears_after_900s_while_counts_stay_cumulative() {
+        let mut collector = LiveHostCollector::new();
+        let ev = KmsgEvent {
+            kind: podstat_schema::telemetry::KmsgKind::HrtimerStall,
+            severity: 3,
+            seq: 1,
+            ts_unix_s: 1_700_000_000,
+            duration_ns: Some(2_500_000),
+            message: "hrtimer: interrupt took 2500000 ns".to_string(),
+        };
+        collector.ingest_kmsg_events(vec![ev], 1_700_000_010);
+        assert_eq!(collector.kmsg_counts.get("hrtimer_stall"), Some(&1));
+        assert_eq!(collector.recent_kmsg.len(), 1);
+
+        // Exactly at 900 seconds: event stays active.
+        collector.ingest_kmsg_events(Vec::new(), 1_700_000_900);
+        assert_eq!(collector.recent_kmsg.len(), 1);
+
+        // Past 900 seconds: event prunes and degraded clears, counts remain cumulative.
+        let mut collectors = BTreeMap::new();
+        let health = collector.collect_kmsg_tick(1_700_000_901, &mut collectors);
+        assert!(!health.degraded);
+        assert!(health.recent_events.is_empty());
+        assert_eq!(health.counts.get("hrtimer_stall"), Some(&1));
     }
 }

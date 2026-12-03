@@ -97,8 +97,10 @@ fn one_year_rollup_disk_budget_under_20_mib() {
                 tx_packets: 20_000 * scale,
                 rx_drops: 1,
                 tx_drops: 0,
-                rx_bps: 10_000_000 * scale,
-                tx_bps: 5_000_000 * scale,
+                rx_p95_bps: 8_000_000 * scale,
+                tx_p95_bps: 4_000_000 * scale,
+                rx_max_bps: 10_000_000 * scale,
+                tx_max_bps: 5_000_000 * scale,
             });
         }
         for hour in 0..200_i64 {
@@ -111,8 +113,10 @@ fn one_year_rollup_disk_budget_under_20_mib() {
                 tx_packets: 750 * scale,
                 rx_drops: 0,
                 tx_drops: 0,
-                rx_bps: 4_000_000 * scale,
-                tx_bps: 2_000_000 * scale,
+                rx_p95_bps: 3_000_000 * scale,
+                tx_p95_bps: 1_500_000 * scale,
+                rx_max_bps: 4_000_000 * scale,
+                tx_max_bps: 2_000_000 * scale,
             });
         }
         for tick in 0..600_i64 {
@@ -125,8 +129,10 @@ fn one_year_rollup_disk_budget_under_20_mib() {
                 tx_packets: 100 * scale,
                 rx_drops: 0,
                 tx_drops: 0,
-                rx_bps: 800_000 * scale,
-                tx_bps: 400_000 * scale,
+                rx_p95_bps: 600_000 * scale,
+                tx_p95_bps: 300_000 * scale,
+                rx_max_bps: 800_000 * scale,
+                tx_max_bps: 400_000 * scale,
             });
         }
     }
@@ -236,8 +242,10 @@ fn retention_pruning_preserves_year_and_top_20() {
             tx_packets: 5,
             rx_drops: 0,
             tx_drops: 0,
-            rx_bps: 100,
-            tx_bps: 50,
+            rx_p95_bps: 80,
+            tx_p95_bps: 40,
+            rx_max_bps: 100,
+            tx_max_bps: 50,
         });
     }
     store.upsert_net_batch(&updates).expect("insert 70 months");
@@ -251,4 +259,133 @@ fn retention_pruning_preserves_year_and_top_20() {
     assert_eq!(top.len(), 20);
     assert_eq!(top[0].rx_bytes, 70_000);
     assert_eq!(top[19].rx_bytes, 51_000);
+}
+
+#[test]
+fn net_bucket_tracks_distinct_p95_and_max_bps() {
+    let mut store = Store::open_in_memory().expect("in-memory store");
+    let ts = days_from_civil(2025, 6, 1) * 86_400 + 300;
+    store
+        .upsert_net(&NetBucketUpdate {
+            iface: "eth0".into(),
+            ts_s: ts,
+            rx_bytes: 1_000,
+            tx_bytes: 500,
+            rx_packets: 10,
+            tx_packets: 5,
+            rx_drops: 0,
+            tx_drops: 0,
+            rx_p95_bps: 1_200,
+            tx_p95_bps: 600,
+            rx_max_bps: 5_000,
+            tx_max_bps: 2_500,
+        })
+        .expect("first net upsert");
+    store
+        .upsert_net(&NetBucketUpdate {
+            iface: "eth0".into(),
+            ts_s: ts + 60,
+            rx_bytes: 2_000,
+            tx_bytes: 1_000,
+            rx_packets: 20,
+            tx_packets: 10,
+            rx_drops: 1,
+            tx_drops: 0,
+            rx_p95_bps: 2_400,
+            tx_p95_bps: 1_100,
+            rx_max_bps: 3_000,
+            tx_max_bps: 4_000,
+        })
+        .expect("second net upsert");
+
+    let rows = store.query_net(RollupPeriod::FiveMin, Some("eth0"), 10).expect("query 5m");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].rx_bytes, 3_000);
+    assert_eq!(rows[0].tx_bytes, 1_500);
+    assert_eq!(rows[0].rx_p95_bps, 2_400);
+    assert_eq!(rows[0].tx_p95_bps, 1_100);
+    assert_eq!(rows[0].rx_max_bps, 5_000);
+    assert_eq!(rows[0].tx_max_bps, 4_000);
+}
+
+#[test]
+fn metric_5m_conflict_merges_counts_sums_and_bounds() {
+    let mut store = Store::open_in_memory().expect("in-memory store");
+    let ts = 1_700_000_100;
+    store
+        .upsert_metric_5m(&MetricBucketUpdate {
+            series: "cpu.steal".into(),
+            ts_s: ts,
+            count: 10,
+            sum: 100.0,
+            min: 5.0,
+            p50: 10.0,
+            p95: 18.0,
+            p99: 20.0,
+            max: 22.0,
+            sketch_blob: None,
+        })
+        .expect("first flush");
+    store
+        .upsert_metric_5m(&MetricBucketUpdate {
+            series: "cpu.steal".into(),
+            ts_s: ts + 30,
+            count: 30,
+            sum: 600.0,
+            min: 2.0,
+            p50: 20.0,
+            p95: 35.0,
+            p99: 40.0,
+            max: 45.0,
+            sketch_blob: None,
+        })
+        .expect("second flush");
+
+    let rows = store.query_metric(RollupPeriod::FiveMin, "cpu.steal", 10).expect("query 5m");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].count, 40);
+    assert!((rows[0].mean - 17.5).abs() < 1e-9);
+    assert!((rows[0].min - 2.0).abs() < 1e-9);
+    assert!((rows[0].p50 - 17.5).abs() < 1e-9);
+    assert!((rows[0].p95 - 35.0).abs() < 1e-9);
+    assert!((rows[0].p99 - 40.0).abs() < 1e-9);
+    assert!((rows[0].max - 45.0).abs() < 1e-9);
+}
+
+#[test]
+fn sanitize_f64_handles_non_finite_values() {
+    use crate::rollup::{sanitize_f64, sanitize_opt_f64};
+
+    assert!((sanitize_f64(42.5) - 42.5).abs() < f64::EPSILON);
+    assert_eq!(sanitize_f64(f64::NAN).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(sanitize_f64(f64::INFINITY).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(sanitize_f64(f64::NEG_INFINITY).to_bits(), 0.0_f64.to_bits());
+    assert!((sanitize_opt_f64(Some(3.25)).expect("finite opt") - 3.25).abs() < f64::EPSILON);
+    assert_eq!(sanitize_opt_f64(Some(f64::NAN)), None);
+    assert_eq!(sanitize_opt_f64(Some(f64::INFINITY)), None);
+    assert_eq!(sanitize_opt_f64(None), None);
+
+    let mut store = Store::open_in_memory().expect("in-memory store");
+    store
+        .upsert_metric_5m(&MetricBucketUpdate {
+            series: "cpu.nan_guard".into(),
+            ts_s: 1_700_000_000,
+            count: 2,
+            sum: f64::NAN,
+            min: f64::NEG_INFINITY,
+            p50: f64::NAN,
+            p95: f64::INFINITY,
+            p99: f64::NAN,
+            max: f64::INFINITY,
+            sketch_blob: None,
+        })
+        .expect("non-finite metric upsert must succeed on STRICT table");
+    let rows = store.query_metric(RollupPeriod::FiveMin, "cpu.nan_guard", 5).expect("query");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].mean.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(rows[0].min.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(rows[0].p50.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(rows[0].p95.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(rows[0].p99.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(rows[0].max.to_bits(), 0.0_f64.to_bits());
 }

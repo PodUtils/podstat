@@ -16,6 +16,8 @@ mod views;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_audit;
 
 use clap::Parser;
 use cli::{BenchArgs, Cli, Command, ExportArgs, ImportVnstatArgs, RunArgs};
@@ -65,17 +67,41 @@ fn main() -> ExitCode {
         }
     };
 
-    let db_path = paths::resolve_db_path(cli.db.as_deref());
     match cli.command {
-        None => finish(views::run_view(&cli, &db_path)),
-        Some(Command::Daemon(ref daemon_args)) => finish(daemon::run_daemon(&db_path, daemon_args, cli.json)),
+        None => {
+            let db_path = paths::resolve_db_path_for_read(cli.db.as_deref());
+            finish(views::run_view(&cli, &db_path))
+        }
+        Some(Command::Daemon(ref daemon_args)) => {
+            let db_path = paths::resolve_db_path(cli.db.as_deref());
+            finish(daemon::run_daemon(&db_path, daemon_args, cli.json))
+        }
         Some(Command::Run(ref run_args)) => run_probe_cmd(run_args, cli.json),
-        Some(Command::Bench(ref bench_args)) => finish(run_bench_cmd(&db_path, bench_args, cli.json)),
+        Some(Command::Bench(ref bench_args)) => {
+            let db_path = if bench_args.save_baseline {
+                paths::resolve_db_path(cli.db.as_deref())
+            } else {
+                paths::resolve_db_path_for_read(cli.db.as_deref())
+            };
+            finish(run_bench_cmd(&db_path, bench_args, cli.json))
+        }
         Some(Command::Info) => finish(run_info_cmd(cli.json)),
-        Some(Command::Export(ref export_args)) => finish(run_export_cmd(&db_path, export_args, cli.json)),
-        Some(Command::ImportVnstat(ref import_args)) => finish(run_import_cmd(&db_path, import_args, cli.json)),
-        Some(Command::Alerts) => finish(run_alerts_cmd(&db_path, cli.json)),
-        Some(Command::Service(ref service_args)) => finish(service::run_service(service_args, &db_path, cli.json)),
+        Some(Command::Export(ref export_args)) => {
+            let db_path = paths::resolve_db_path_for_read(cli.db.as_deref());
+            finish(run_export_cmd(&db_path, export_args, cli.json))
+        }
+        Some(Command::ImportVnstat(ref import_args)) => {
+            let db_path = paths::resolve_db_path(cli.db.as_deref());
+            finish(run_import_cmd(&db_path, import_args, cli.json))
+        }
+        Some(Command::Alerts) => {
+            let db_path = paths::resolve_db_path_for_read(cli.db.as_deref());
+            finish(run_alerts_cmd(&db_path, cli.json))
+        }
+        Some(Command::Service(ref service_args)) => {
+            let db_path = paths::resolve_db_path(cli.db.as_deref());
+            finish(service::run_service(service_args, &db_path, cli.json))
+        }
         Some(Command::Man(man_args)) => {
             let req = pod_manual::Request {
                 section: man_args.section,
@@ -186,9 +212,18 @@ fn run_info_cmd(json_out: bool) -> Result<(), String> {
 }
 
 fn run_export_cmd(db_path: &Path, args: &ExportArgs, json_out: bool) -> Result<(), String> {
-    let frame = views::collect_live_frame(250);
+    let mut frame = views::collect_live_frame(250);
     let store = views::open_store_if_exists(db_path)?;
     if json_out && !args.prometheus {
+        if let Some(st) = &store
+            && let Ok(db_alerts) = st.query_alerts()
+        {
+            let active: Vec<_> = db_alerts.into_iter().filter(|a| a.active).collect();
+            if !active.is_empty() {
+                frame.health.degraded = true;
+                frame.health.active_alerts = active;
+            }
+        }
         let text = serde_json::to_string_pretty(&frame).map_err(|e| format!("json serialize: {e}"))?;
         println!("{text}");
     } else {

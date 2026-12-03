@@ -80,6 +80,8 @@ pub struct AlertState {
     pub severity: AlertSeverity,
     pub active: bool,
     pub consecutive_failures: u32,
+    #[serde(default)]
+    pub consecutive_ok: u32,
     pub opened_at_s: Option<i64>,
     pub last_change_s: i64,
     pub message: String,
@@ -133,6 +135,8 @@ pub struct ProbeReportV1 {
     pub heartbeats: Vec<NodeEvalReport>,
     pub disagreements: Vec<VantageDisagreement>,
     pub transitions: Vec<AlertTransition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sink_errors: Vec<String>,
     pub ok: bool,
 }
 

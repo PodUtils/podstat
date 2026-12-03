@@ -97,6 +97,7 @@ fn kmsg_canary_alert_and_wal_checkpoint_persistence() {
         severity: AlertSeverity::Critical,
         active: true,
         consecutive_failures: 3,
+        consecutive_ok: 0,
         opened_at_s: Some(1_700_000_050),
         last_change_s: 1_700_000_250,
         message: "CPU steal above 25%".into(),
@@ -148,6 +149,165 @@ fn disk_full_write_pause_guard() {
     store.upsert_metric_5m(&sample_metric("cpu.user", 1_700_000_300, None)).expect("resumed");
     let rows = store.query_metric(RollupPeriod::FiveMin, "cpu.user", 10).expect("read resumed");
     assert_eq!(rows.len(), 2);
+}
+
+#[test]
+fn open_read_only_reads_concurrently_and_pauses_writes() {
+    let temp = TempDb::new("read-only");
+    let mut writer = Store::open(temp.path()).expect("open writer");
+    writer.upsert_metric_5m(&sample_metric("cpu.user", 1_700_000_000, None)).expect("seed metric");
+    let alert_a = AlertState {
+        key: "a:probe".into(),
+        severity: AlertSeverity::Warn,
+        active: true,
+        consecutive_failures: 2,
+        consecutive_ok: 1,
+        opened_at_s: Some(1_700_000_000),
+        last_change_s: 1_700_000_010,
+        message: "probe degraded".into(),
+        external_ref: None,
+    };
+    writer.save_alert(&alert_a).expect("seed alert");
+
+    // Open read-only connection concurrently while writer remains open.
+    let mut reader = Store::open_read_only(temp.path()).expect("open read-only");
+    assert!(reader.writes_paused());
+    assert_eq!(reader.check_disk_space(), None);
+    assert!(reader.writes_paused());
+    assert_eq!(reader.query_metric(RollupPeriod::FiveMin, "cpu.user", 10).expect("ro metric").len(), 1);
+    assert_eq!(reader.query_alerts().expect("ro alerts"), vec![alert_a.clone()]);
+
+    // Write attempts on read-only store pause cleanly without modifying rows.
+    let ignored_alert = AlertState {
+        key: "z:ignored".into(),
+        severity: AlertSeverity::Critical,
+        active: true,
+        consecutive_failures: 9,
+        consecutive_ok: 0,
+        opened_at_s: Some(1_700_000_020),
+        last_change_s: 1_700_000_020,
+        message: "must not write".into(),
+        external_ref: None,
+    };
+    reader.upsert_metric_5m(&sample_metric("cpu.user", 1_700_000_300, None)).expect("ro paused metric");
+    reader.save_alert(&ignored_alert).expect("ro paused alert");
+    reader.save_alerts_batch(&[&ignored_alert]).expect("ro paused batch");
+    reader.checkpoint_and_vacuum().expect("ro paused checkpoint");
+    assert_eq!(reader.query_alerts().expect("unchanged alerts"), vec![alert_a.clone()]);
+
+    // Reader observes subsequent committed writes from the open writer.
+    let alert_b = AlertState {
+        key: "b:disk".into(),
+        severity: AlertSeverity::Critical,
+        active: false,
+        consecutive_failures: 0,
+        consecutive_ok: 4,
+        opened_at_s: None,
+        last_change_s: 1_700_000_050,
+        message: "disk recovered".into(),
+        external_ref: Some("gh#12".into()),
+    };
+    writer.save_alert(&alert_b).expect("writer alert b");
+    assert_eq!(reader.query_alerts().expect("see alert b"), vec![alert_a, alert_b]);
+}
+
+#[test]
+fn save_alerts_batch_preserves_consecutive_ok_and_migrates_legacy_alerts() {
+    let mut store = Store::open_in_memory().expect("in-memory store");
+    store.save_alerts_batch(&[]).expect("empty batch");
+
+    let first = AlertState {
+        key: "alert:one".into(),
+        severity: AlertSeverity::Warn,
+        active: true,
+        consecutive_failures: 2,
+        consecutive_ok: 1,
+        opened_at_s: Some(1_700_000_000),
+        last_change_s: 1_700_000_060,
+        message: "first alert".into(),
+        external_ref: None,
+    };
+    let second = AlertState {
+        key: "alert:two".into(),
+        severity: AlertSeverity::Critical,
+        active: false,
+        consecutive_failures: 0,
+        consecutive_ok: 5,
+        opened_at_s: None,
+        last_change_s: 1_700_000_120,
+        message: "second recovered".into(),
+        external_ref: Some("ref#2".into()),
+    };
+    store.save_alerts_batch(&[&first, &second]).expect("batch save");
+    assert_eq!(store.query_alerts().expect("query batch"), vec![first.clone(), second.clone()]);
+
+    let updated_first = AlertState { consecutive_ok: 3, active: false, ..first };
+    store.save_alerts_batch(&[&updated_first]).expect("batch update");
+    assert_eq!(store.query_alerts().expect("query updated"), vec![updated_first, second]);
+
+    // Legacy DB with schema_version=1 but no consecutive_ok column migrates cleanly.
+    let legacy = TempDb::new("legacy-alerts");
+    std::fs::create_dir_all(legacy.path().parent().expect("parent")).expect("mkdir");
+    {
+        let conn = Connection::open(legacy.path()).expect("open legacy");
+        conn.execute_batch(
+            "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT, WITHOUT ROWID;
+             INSERT INTO meta (k, v) VALUES ('schema_version', '1');
+             CREATE TABLE alerts (
+                 key TEXT PRIMARY KEY,
+                 severity TEXT NOT NULL,
+                 active INTEGER NOT NULL,
+                 consecutive_failures INTEGER NOT NULL,
+                 opened_at_s INTEGER,
+                 last_change_s INTEGER NOT NULL,
+                 message TEXT NOT NULL,
+                 external_ref TEXT
+             ) STRICT, WITHOUT ROWID;
+             INSERT INTO alerts (key, severity, active, consecutive_failures, opened_at_s, last_change_s, message, external_ref)
+             VALUES ('legacy:key', 'warn', 1, 4, 1700000000, 1700000010, 'old row', NULL);",
+        )
+        .expect("seed legacy schema");
+    }
+    let migrated = Store::open(legacy.path()).expect("migrate legacy db");
+    let rows = migrated.query_alerts().expect("query migrated alerts");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, "legacy:key");
+    assert_eq!(rows[0].consecutive_failures, 4);
+    assert_eq!(rows[0].consecutive_ok, 0);
+}
+
+#[test]
+fn save_baseline_and_canary_sanitize_non_finite_floats() {
+    let mut store = Store::open_in_memory().expect("in-memory store");
+    store
+        .save_baseline(1_700_000_000, f64::NAN, Some(f64::INFINITY), Some(f64::NEG_INFINITY))
+        .expect("save non-finite baseline");
+    let base = store.load_baseline().expect("load baseline").expect("baseline row");
+    assert_eq!(base.ops_per_sec.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(base.mem_p50_ns, None);
+    assert_eq!(base.fsync_p50_ms, None);
+
+    store
+        .record_canary(&CanarySummary {
+            ts_ms: 1_700_000_600_000,
+            ops_per_sec: f64::INFINITY,
+            canary_ratio: f64::NAN,
+            cpu_wall_ratio: f64::NEG_INFINITY,
+            regime: "noisy".into(),
+            mem_p50_ns: Some(f64::NAN),
+            mem_spread: Some(f64::INFINITY),
+            fsync_p50_ms: Some(1.25),
+            degraded: true,
+        })
+        .expect("record non-finite canary");
+    let hist = store.query_canary_history(5).expect("query canary");
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].ops_per_sec.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(hist[0].canary_ratio.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(hist[0].cpu_wall_ratio.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(hist[0].mem_p50_ns, None);
+    assert_eq!(hist[0].mem_spread, None);
+    assert!((hist[0].fsync_p50_ms.expect("finite fsync") - 1.25).abs() < f64::EPSILON);
 }
 
 fn create_synthetic_vnstat_db(path: &Path, dbversion: &str) {

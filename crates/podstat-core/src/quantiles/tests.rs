@@ -96,3 +96,55 @@ fn ddsketch_encode_decode_roundtrip_and_errors() {
     let empty_rt = DdSketch::decode(&empty.encode()).expect("decode empty sketch");
     assert!(empty_rt.is_empty());
 }
+
+#[test]
+fn small_ring_spills_cleanly_past_32_samples_without_mean_corruption() {
+    let mut ring = SmallRing::new();
+    for i in 1..=100 {
+        ring.push(f64::from(i));
+    }
+
+    assert_eq!(ring.count(), 100);
+    assert!((ring.sum() - 5_050.0).abs() < 1e-9);
+
+    let s = ring.summary();
+    assert_eq!(s.count, 100);
+    assert!((s.mean - 50.5).abs() < 1e-9);
+    assert!((s.min - 1.0).abs() < 1e-9);
+    assert!((s.max - 100.0).abs() < 1e-9);
+    assert!((s.p50 - 50.5).abs() / 50.5 <= 0.04, "unexpected p50: {}", s.p50);
+    assert!((s.p95 - 95.0).abs() / 95.0 <= 0.04, "unexpected p95: {}", s.p95);
+    assert!((s.p99 - 99.0).abs() / 99.0 <= 0.04, "unexpected p99: {}", s.p99);
+
+    let sketch = ring.to_ddsketch();
+    assert_eq!(sketch.count, 100);
+    assert!((sketch.sum - 5_050.0).abs() < 1e-9);
+    assert!((sketch.min - 1.0).abs() < 1e-9);
+    assert!((sketch.max - 100.0).abs() < 1e-9);
+    assert!((sketch.quantile(0.50) - 50.5).abs() / 50.5 <= 0.04);
+    assert!((sketch.quantile(0.95) - 95.0).abs() / 95.0 <= 0.04);
+    assert!((sketch.quantile(0.99) - 99.0).abs() / 99.0 <= 0.04);
+
+    for i in 101..=300 {
+        ring.push(f64::from(i));
+    }
+    let s300 = ring.summary();
+    assert_eq!(s300.count, 300);
+    assert!((ring.sum() - 45_150.0).abs() < 1e-9);
+    assert!((s300.mean - 150.5).abs() < 1e-9);
+    assert!((s300.min - 1.0).abs() < 1e-9);
+    assert!((s300.max - 300.0).abs() < 1e-9);
+}
+
+#[test]
+fn ddsketch_decode_rejects_min_greater_than_max() {
+    let mut sketch = DdSketch::new();
+    sketch.add(10.0);
+    sketch.add(20.0);
+    let mut corrupt = sketch.encode();
+    // Overwrite encoded min (bytes 28..36) and max (bytes 36..44) so min > max.
+    corrupt[28..36].copy_from_slice(&50.0_f64.to_le_bytes());
+    corrupt[36..44].copy_from_slice(&5.0_f64.to_le_bytes());
+    let err = DdSketch::decode(&corrupt).expect_err("must reject min > max");
+    assert!(err.contains("min exceeds max"), "unexpected error: {err}");
+}

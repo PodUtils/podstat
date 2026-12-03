@@ -8,7 +8,7 @@ agreement, and alert delivery entries for `podstat`.
 **Milestone:** M1
 **Priority:** P2
 **Effort:** M
-**Status:** open
+**Status:** done
 
 ## Problem
 
@@ -68,6 +68,10 @@ cargo test --workspace --all-features -- dual_clock
 
 `T-001` is done.
 
+## Done
+
+2026-12-03. Implemented sans-IO dual-clock evaluator (`crates/podstat-core/src/dual_clock.rs`) with RTT-scaled `dead_after` floored by `interval_mult * heartbeat_interval`, `Silent` > `Stalled(k)` > `Ok` precedence, `progress_unknown` handling, never-pinged checks, and `CanaryVerifier`. Verified with `cargo test --locked --workspace --all-features -- dual_clock` (all tests passed).
+
 # T-003: Outside HTTPS and node prober, heartbeat monitor, and alert sinks for cfb A-X-09 (GitHub #2)
 
 **Source:** GitHub #2
@@ -75,7 +79,7 @@ cargo test --workspace --all-features -- dual_clock
 **Milestone:** M2
 **Priority:** P2
 **Effort:** L
-**Status:** open
+**Status:** done
 
 ## Problem
 
@@ -133,3 +137,7 @@ cargo test --workspace --all-features -- prober
 ## Start condition
 
 `T-002` is done.
+
+## Done
+
+2026-12-03. Implemented `podstat-probe` (`crates/podstat-probe/src/`) with concurrent HTTPS (`pod-tls`, `pod-proxy`, `pod-dns`) and `podssh` probers, restart-safe heartbeat ingestion, multi-vantage disagreement detection, persisted `AlertEngine` hysteresis (`open_after_failures = 3`, `close_after_ok`), webhook/GitHub issue/pure-Rust SMTP alert sinks, state lockfile, `podstat run --config FILE --state FILE --json`, and `action.yml`. Verified with `cargo test --locked -p podstat-probe --all-features` (17/17 loopback tests passed) and live binary end-to-end QA.

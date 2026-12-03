@@ -105,10 +105,27 @@ pub fn parse_proc_vmstat(text: &str) -> RawVmStat {
     out
 }
 
-/// Build a `ZswapSample` from sysfs/debugfs values and `vmstat` deltas.
-pub fn build_zswap_sample(sysfs: &ZswapSysfs, prev_vm: Option<&RawVmStat>, curr_vm: &RawVmStat) -> ZswapSample {
+fn system_page_size() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if size > 0 {
+            return size as u64;
+        }
+    }
+    4096
+}
+
+fn build_zswap_sample_with_page_size(
+    sysfs: &ZswapSysfs,
+    prev_vm: Option<&RawVmStat>,
+    curr_vm: &RawVmStat,
+    page_size: u64,
+) -> ZswapSample {
+    let page_bytes = page_size.max(1) as f64;
     let compression_ratio = match (sysfs.stored_pages, sysfs.pool_total_size_bytes) {
-        (Some(pages), Some(pool)) if pool > 0 => Some((pages as f64 * 4096.0) / pool as f64),
+        (Some(pages), Some(pool)) if pool > 0 => Some((pages as f64 * page_bytes) / pool as f64),
         _ => None,
     };
     let (zswpin_delta, zswpout_delta) = match prev_vm {
@@ -124,6 +141,11 @@ pub fn build_zswap_sample(sysfs: &ZswapSysfs, prev_vm: Option<&RawVmStat>, curr_
         zswpin_delta,
         zswpout_delta,
     }
+}
+
+/// Build a `ZswapSample` from sysfs/debugfs values and `vmstat` deltas.
+pub fn build_zswap_sample(sysfs: &ZswapSysfs, prev_vm: Option<&RawVmStat>, curr_vm: &RawVmStat) -> ZswapSample {
+    build_zswap_sample_with_page_size(sysfs, prev_vm, curr_vm, system_page_size())
 }
 
 /// Read zswap parameters from sysfs (world-readable) and pool stats from debugfs when permitted.
@@ -264,11 +286,17 @@ PageTables:        32768 kB
             stored_pages: Some(1536),
         };
         let s_priv = build_zswap_sample(&priv_sysfs, Some(&prev), &curr);
+        let expected_ratio = (1536.0 * (system_page_size() as f64)) / ((2 * 1024 * 1024) as f64);
         assert!(s_priv.enabled);
         assert_eq!(s_priv.compressor.as_deref(), Some("zstd"));
-        assert!((s_priv.compression_ratio.expect("ratio") - 3.0).abs() < 1e-6);
+        assert!((s_priv.compression_ratio.expect("ratio") - expected_ratio).abs() < 1e-6);
         assert_eq!(s_priv.zswpin_delta, 4);
         assert_eq!(s_priv.zswpout_delta, 12);
+
+        let s_4k = build_zswap_sample_with_page_size(&priv_sysfs, Some(&prev), &curr, 4096);
+        assert!((s_4k.compression_ratio.expect("4k ratio") - 3.0).abs() < 1e-6);
+        let s_64k = build_zswap_sample_with_page_size(&priv_sysfs, Some(&prev), &curr, 65_536);
+        assert!((s_64k.compression_ratio.expect("64k ratio") - 48.0).abs() < 1e-6);
 
         let unpriv_sysfs = ZswapSysfs {
             enabled: true,

@@ -6,6 +6,9 @@ use podstat_schema::prober::{AlertSeverity, AlertTransition};
 use podstat_schema::telemetry::{KmsgKind, TelemetryFrame};
 use serde::{Deserialize, Serialize};
 
+/// Sliding window in seconds for active kernel stall alerts.
+const KERNEL_EVENT_WINDOW_S: i64 = 900;
+
 /// Configurable thresholds for host telemetry alert evaluation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -132,9 +135,13 @@ fn eval_canary_and_kernel(
         } else {
             AlertSeverity::Warn
         };
+        let spread_text = match canary.mem_spread {
+            Some(s) => format!("{s:.2}x"),
+            None => "-".to_string(),
+        };
         let msg = format!(
-            "canary ratio {:.2} (min {:.2}) mem_spread {:?}",
-            canary.canary_ratio, cfg.canary_min_ratio, canary.mem_spread
+            "canary ratio {:.2} (min {:.2}) mem_spread {spread_text}",
+            canary.canary_ratio, cfg.canary_min_ratio
         );
         if let Some(t) = engine.record("host.canary.regression", !bad, sev, &msg, now_s, &cfg.policy) {
             out.push(t);
@@ -151,8 +158,11 @@ fn eval_canary_and_kernel(
         }
     }
 
-    let soft_lockup = frame.health.counts.get(KmsgKind::SoftLockup.as_str()).copied().unwrap_or(0) > 0
-        || frame.health.recent_events.iter().any(|e| e.kind == KmsgKind::SoftLockup);
+    let soft_lockup = frame
+        .health
+        .recent_events
+        .iter()
+        .any(|ev| ev.kind == KmsgKind::SoftLockup && now_s.saturating_sub(ev.ts_unix_s) <= KERNEL_EVENT_WINDOW_S);
     if let Some(t) = engine.record(
         "host.kernel.soft_lockup",
         !soft_lockup,
@@ -164,11 +174,11 @@ fn eval_canary_and_kernel(
         out.push(t);
     }
 
-    let hrtimer_stall = frame
-        .health
-        .recent_events
-        .iter()
-        .any(|e| e.kind == KmsgKind::HrtimerStall && e.duration_ns.unwrap_or(0) >= cfg.hrtimer_stall_min_ns);
+    let hrtimer_stall = frame.health.recent_events.iter().any(|ev| {
+        ev.kind == KmsgKind::HrtimerStall
+            && now_s.saturating_sub(ev.ts_unix_s) <= KERNEL_EVENT_WINDOW_S
+            && ev.duration_ns.unwrap_or(0) >= cfg.hrtimer_stall_min_ns
+    });
     if let Some(t) = engine.record(
         "host.kernel.hrtimer_stall",
         !hrtimer_stall,

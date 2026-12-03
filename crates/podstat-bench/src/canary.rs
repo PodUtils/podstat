@@ -11,7 +11,10 @@ use podstat_schema::SCHEMA_BENCH_V1;
 use podstat_schema::bench::{BenchReportV1, CanaryComparison, CanarySummary};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const MICRO_CANARY_MIN_REM_MS: u64 = 15;
+const MICRO_CANARY_MEM_BYTES: usize = 4 * 1024 * 1024;
 
 /// Execution profile for `run_bench`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,12 +146,13 @@ impl Default for IdleCanaryConfig {
 pub struct IdleCanaryGate {
     cfg: IdleCanaryConfig,
     last_run_s: Option<i64>,
+    last_run_mono: Option<Instant>,
 }
 
 impl IdleCanaryGate {
     /// Creates a new gate with no prior run recorded.
     pub fn new(cfg: IdleCanaryConfig) -> Self {
-        Self { cfg, last_run_s: None }
+        Self { cfg, last_run_s: None, last_run_mono: None }
     }
 
     /// Returns the gate configuration.
@@ -163,24 +167,36 @@ impl IdleCanaryGate {
 
     /// Returns `true` only when enabled, interval elapsed, and host CPU is below threshold.
     pub fn should_run(&self, now_s: i64, host_cpu_pct: f64) -> bool {
+        self.should_run_at(now_s, Instant::now(), host_cpu_pct)
+    }
+
+    fn should_run_at(&self, now_s: i64, now_mono: Instant, host_cpu_pct: f64) -> bool {
         if !self.cfg.enabled {
             return false;
         }
         if !host_cpu_pct.is_finite() || host_cpu_pct >= self.cfg.max_host_cpu_pct {
             return false;
         }
-        match self.last_run_s {
-            None => true,
-            Some(prev) => {
-                let elapsed = now_s.saturating_sub(prev);
-                elapsed >= 0 && (elapsed as u64) >= self.cfg.interval_s
-            }
+        if self.last_run_s.is_none() && self.last_run_mono.is_none() {
+            return true;
         }
+        let interval = Duration::from_secs(self.cfg.interval_s);
+        let mono_due = self.last_run_mono.is_some_and(|prev| now_mono.saturating_duration_since(prev) >= interval);
+        let wall_due = self.last_run_s.is_some_and(|prev| {
+            let elapsed = now_s.saturating_sub(prev);
+            elapsed >= 0 && (elapsed as u64) >= self.cfg.interval_s
+        });
+        mono_due || wall_due
     }
 
     /// Records the Unix second timestamp of a completed canary execution.
     pub fn record_run(&mut self, now_s: i64) {
+        self.record_run_at(now_s, Instant::now());
+    }
+
+    fn record_run_at(&mut self, now_s: i64, now_mono: Instant) {
         self.last_run_s = Some(now_s);
+        self.last_run_mono = Some(now_mono);
     }
 }
 
@@ -332,10 +348,11 @@ pub fn run_bench(opts: &BenchOptions, baseline: Option<&CanaryBaseline>, cfg: &I
     let memory = if opts.include_mem {
         let rem = remaining_ms(bench_start, total_budget_ms);
         match opts.mode {
-            BenchMode::MicroCanary if rem < 4 => None,
+            BenchMode::MicroCanary if rem < MICRO_CANARY_MIN_REM_MS => None,
             BenchMode::MicroCanary => {
                 let mut mem_cfg = MemProbeConfig::micro_canary();
-                mem_cfg.max_wall_ms = rem.min(20);
+                mem_cfg.working_set_bytes = MICRO_CANARY_MEM_BYTES;
+                mem_cfg.max_wall_ms = if opts.include_fsync { (rem / 2).min(15) } else { rem.min(15) };
                 Some(run_mem_probe(&mem_cfg))
             }
             BenchMode::Quick => Some(run_mem_probe(&MemProbeConfig::quick())),
@@ -348,7 +365,7 @@ pub fn run_bench(opts: &BenchOptions, baseline: Option<&CanaryBaseline>, cfg: &I
     let fsync = if opts.include_fsync {
         let rem = remaining_ms(bench_start, total_budget_ms);
         let fsync_cfg = match opts.mode {
-            BenchMode::MicroCanary if rem < 4 => None,
+            BenchMode::MicroCanary if rem < MICRO_CANARY_MIN_REM_MS => None,
             BenchMode::MicroCanary => Some(FsyncProbeConfig::micro_canary(opts.scratch_dir.clone(), rem.min(15))),
             BenchMode::Quick => Some(FsyncProbeConfig::quick(opts.scratch_dir.clone())),
             BenchMode::Full => Some(FsyncProbeConfig::full(opts.scratch_dir.clone())),

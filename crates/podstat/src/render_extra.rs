@@ -235,6 +235,9 @@ pub fn render_probe_report_text(report: &ProbeReportV1) -> String {
     for t in &report.transitions {
         let _ = writeln!(out, "  transition {}", t.summary);
     }
+    for err in &report.sink_errors {
+        let _ = writeln!(out, "  sink_error {err}");
+    }
     out
 }
 

@@ -121,31 +121,65 @@ fn detect_fs_warning(_path: &Path) -> Option<String> {
     None
 }
 
+/// Maximum retries when exclusive scratch file creation hits a name collision.
+const MAX_CREATE_ATTEMPTS: usize = 8;
+
 #[cfg(target_os = "linux")]
 fn is_direct_io_unsupported(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP))
         || matches!(err.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported)
 }
 
-fn open_buffered(path: &Path, truncate: bool) -> io::Result<File> {
-    OpenOptions::new().read(true).write(true).create(true).truncate(truncate).open(path)
+#[cfg(unix)]
+fn open_buffered_new(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)
+}
+
+#[cfg(not(unix))]
+fn open_buffered_new(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create_new(true).open(path)
 }
 
 #[cfg(target_os = "linux")]
-fn open_scratch_file(path: &Path) -> io::Result<(File, bool)> {
+fn open_scratch_new(path: &Path) -> io::Result<(File, bool)> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    match OpenOptions::new().read(true).write(true).create(true).truncate(true).custom_flags(libc::O_DIRECT).open(path)
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECT)
+        .open(path)
     {
         Ok(file) => Ok((file, true)),
-        Err(err) if is_direct_io_unsupported(&err) => Ok((open_buffered(path, true)?, false)),
+        Err(err) if is_direct_io_unsupported(&err) => Ok((open_buffered_new(path)?, false)),
         Err(err) => Err(err),
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_scratch_file(path: &Path) -> io::Result<(File, bool)> {
-    Ok((open_buffered(path, true)?, false))
+fn open_scratch_new(path: &Path) -> io::Result<(File, bool)> {
+    Ok((open_buffered_new(path)?, false))
+}
+
+#[cfg(target_os = "linux")]
+fn clear_direct_io(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid open file descriptor owned by `file`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Clearing `O_DIRECT` on an owned file descriptor avoids TOCTOU re-open.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_DIRECT) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -163,21 +197,39 @@ fn write_block_at(file: &mut File, buf: &[u8], offset: u64) -> io::Result<()> {
 
 fn make_scratch_path(dir: &Path) -> PathBuf {
     let pid = std::process::id();
-    let seq = u128::from(SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed));
-    let ts = now_unix_nanos().wrapping_add(seq);
-    dir.join(format!(".podstat-fsync-probe.{pid}.{ts}"))
+    let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = now_unix_nanos();
+    dir.join(format!(".podstat-fsync-probe.{pid}.{ts}.{seq}"))
 }
 
-/// Opens the scratch file, writes real data blocks across `slots`, and syncs metadata once.
+fn create_scratch_file(dir: &Path) -> io::Result<(ScratchFileGuard, File, bool)> {
+    let mut last_err = None;
+    for _ in 0..MAX_CREATE_ATTEMPTS {
+        let path = make_scratch_path(dir);
+        match open_scratch_new(&path) {
+            Ok((file, direct_io)) => {
+                // Construct guard only after exclusive creation succeeds.
+                let guard = ScratchFileGuard { path };
+                return Ok((guard, file, direct_io));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "scratch file collision")))
+}
+
+/// Creates the scratch file exclusively, writes data blocks across `slots`, and syncs metadata once.
 #[cfg(target_os = "linux")]
-fn prepare_scratch_file(path: &Path, slots: usize, block: &AlignedBlock) -> io::Result<(File, bool)> {
-    let (mut file, mut direct_io) = open_scratch_file(path)?;
+fn prepare_scratch_file(dir: &Path, slots: usize, block: &AlignedBlock) -> io::Result<(ScratchFileGuard, File, bool)> {
+    let (guard, mut file, mut direct_io) = create_scratch_file(dir)?;
     for slot in 0..slots {
         let offset = (slot * FSYNC_BLOCK_BYTES) as u64;
         if let Err(err) = write_block_at(&mut file, &block.0, offset) {
             if direct_io && is_direct_io_unsupported(&err) {
-                drop(file);
-                file = open_buffered(path, false)?;
+                clear_direct_io(&file)?;
                 direct_io = false;
                 write_block_at(&mut file, &block.0, offset)?;
                 continue;
@@ -186,18 +238,18 @@ fn prepare_scratch_file(path: &Path, slots: usize, block: &AlignedBlock) -> io::
         }
     }
     file.sync_all()?;
-    Ok((file, direct_io))
+    Ok((guard, file, direct_io))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn prepare_scratch_file(path: &Path, slots: usize, block: &AlignedBlock) -> io::Result<(File, bool)> {
-    let (mut file, direct_io) = open_scratch_file(path)?;
+fn prepare_scratch_file(dir: &Path, slots: usize, block: &AlignedBlock) -> io::Result<(ScratchFileGuard, File, bool)> {
+    let (guard, mut file, direct_io) = create_scratch_file(dir)?;
     for slot in 0..slots {
         let offset = (slot * FSYNC_BLOCK_BYTES) as u64;
         write_block_at(&mut file, &block.0, offset)?;
     }
     file.sync_all()?;
-    Ok((file, direct_io))
+    Ok((guard, file, direct_io))
 }
 
 /// Runs the 4 KiB `O_DIRECT` + `fdatasync` scratch latency probe.
@@ -213,12 +265,9 @@ pub fn run_fsync_probe(cfg: &FsyncProbeConfig) -> io::Result<FsyncProbe> {
     }
 
     let fs_warning = detect_fs_warning(&dir);
-    let scratch_path = make_scratch_path(&dir);
-
-    // Declare the drop guard before the file handle so the handle closes first on Windows.
-    let _guard = ScratchFileGuard { path: scratch_path.clone() };
     let mut block = AlignedBlock([0xA5; FSYNC_BLOCK_BYTES]);
-    let (mut file, direct_io) = prepare_scratch_file(&scratch_path, slots, &block)?;
+    // Bind the drop guard before the file handle so the handle closes first on Windows.
+    let (_guard, mut file, direct_io) = prepare_scratch_file(&dir, slots, &block)?;
 
     let nonce = (now_unix_nanos() as u64) ^ u64::from(std::process::id());
     let mut latencies_ms = Vec::with_capacity(samples_target);
@@ -290,5 +339,32 @@ mod tests {
         let leftover: Vec<_> = fs::read_dir(&dir).expect("read test scratch dir").filter_map(Result::ok).collect();
         let _ = fs::remove_dir_all(&dir);
         assert!(leftover.is_empty(), "fsync probe leaked scratch files: {leftover:?}");
+    }
+
+    #[test]
+    fn exclusive_scratch_creation_preserves_existing_file() {
+        let unique = format!("podstat-fsync-excl-{}-{}", std::process::id(), now_unix_nanos());
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        let existing = dir.join("preexisting.dat");
+        fs::write(&existing, b"keep-me").expect("write preexisting file");
+
+        let err = open_scratch_new(&existing).expect_err("must reject existing file");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&existing).expect("existing file intact"), b"keep-me");
+
+        let (guard, file, _) = create_scratch_file(&dir).expect("exclusive create succeeds");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file.metadata().expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let created_path = guard.path.clone();
+        drop(file);
+        drop(guard);
+        assert!(!created_path.exists(), "guard must remove newly created scratch file");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

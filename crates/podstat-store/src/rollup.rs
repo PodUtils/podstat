@@ -6,7 +6,7 @@ use crate::query::RollupPeriod;
 use crate::retention::trim_net_top;
 use crate::schema;
 use crate::time::{floor_5m, floor_day, floor_hour, floor_month, floor_year, u64_to_i64};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OpenFlags, Transaction, params};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -32,8 +32,10 @@ pub struct NetBucketUpdate {
     pub tx_packets: u64,
     pub rx_drops: u64,
     pub tx_drops: u64,
-    pub rx_bps: u64,
-    pub tx_bps: u64,
+    pub rx_p95_bps: u64,
+    pub tx_p95_bps: u64,
+    pub rx_max_bps: u64,
+    pub tx_max_bps: u64,
 }
 
 /// Aggregated metric bucket written to `metric_5m` or higher rollup tables.
@@ -94,6 +96,20 @@ impl Store {
             min_free_bytes: DEFAULT_MIN_FREE_BYTES,
             writes_paused: false,
             free_space_fn: Box::new(default_free_space),
+        })
+    }
+
+    /// Opens an existing SQLite store in read-only mode without DDL or writes.
+    pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        let conn =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.execute_batch(schema::READ_ONLY_PRAGMAS)?;
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+            writes_paused: true,
+            free_space_fn: Box::new(|_| None),
         })
     }
 
@@ -251,8 +267,10 @@ fn upsert_net_in_tx(tx: &Transaction<'_>, update: &NetBucketUpdate) -> Result<()
     let tx_packets = u64_to_i64(update.tx_packets);
     let rx_drops = u64_to_i64(update.rx_drops);
     let tx_drops = u64_to_i64(update.tx_drops);
-    let rx_bps = u64_to_i64(update.rx_bps);
-    let tx_bps = u64_to_i64(update.tx_bps);
+    let rx_p95_bps = u64_to_i64(update.rx_p95_bps);
+    let tx_p95_bps = u64_to_i64(update.tx_p95_bps);
+    let rx_max_bps = u64_to_i64(update.rx_max_bps);
+    let tx_max_bps = u64_to_i64(update.tx_max_bps);
 
     for (table, bucket_ts) in buckets {
         let sql = format!(
@@ -275,8 +293,8 @@ fn upsert_net_in_tx(tx: &Transaction<'_>, update: &NetBucketUpdate) -> Result<()
         tx.execute(
             &sql,
             params![
-                iface_id, bucket_ts, rx_bytes, tx_bytes, rx_packets, tx_packets, rx_drops, tx_drops, rx_bps, tx_bps,
-                rx_bps, tx_bps
+                iface_id, bucket_ts, rx_bytes, tx_bytes, rx_packets, tx_packets, rx_drops, tx_drops, rx_p95_bps,
+                tx_p95_bps, rx_max_bps, tx_max_bps
             ],
         )?;
     }
@@ -312,41 +330,75 @@ fn upsert_metric_in_tx(
     tx.execute("INSERT OR IGNORE INTO series (name) VALUES (?1)", [&update.series])?;
     let series_id: i64 = tx.query_row("SELECT id FROM series WHERE name = ?1", [&update.series], |row| row.get(0))?;
     let sketch: Option<&[u8]> = if keep_sketch { update.sketch_blob.as_deref() } else { None };
-    let sql = format!(
-        "INSERT INTO {table} (
+    let sql = if period == RollupPeriod::FiveMin {
+        // Merge partial 5m flushes or mid-bucket restarts without losing counts or sums.
+        "INSERT INTO metric_5m (
              series_id, ts_s, count, sum, min, p50, p95, p99, max, sketch
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(series_id, ts_s) DO UPDATE SET
-             count = excluded.count,
-             sum = excluded.sum,
-             min = excluded.min,
-             p50 = excluded.p50,
-             p95 = excluded.p95,
-             p99 = excluded.p99,
-             max = excluded.max,
-             sketch = excluded.sketch"
-    );
+             count = count + excluded.count,
+             sum = sum + excluded.sum,
+             min = MIN(min, excluded.min),
+             p50 = CASE
+                 WHEN (count + excluded.count) > 0
+                 THEN (p50 * count + excluded.p50 * excluded.count) / CAST(count + excluded.count AS REAL)
+                 ELSE excluded.p50
+             END,
+             p95 = MAX(p95, excluded.p95),
+             p99 = MAX(p99, excluded.p99),
+             max = MAX(max, excluded.max),
+             sketch = NULL"
+            .to_string()
+    } else {
+        format!(
+            "INSERT INTO {table} (
+                 series_id, ts_s, count, sum, min, p50, p95, p99, max, sketch
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(series_id, ts_s) DO UPDATE SET
+                 count = excluded.count,
+                 sum = excluded.sum,
+                 min = excluded.min,
+                 p50 = excluded.p50,
+                 p95 = excluded.p95,
+                 p99 = excluded.p99,
+                 max = excluded.max,
+                 sketch = excluded.sketch"
+        )
+    };
     tx.execute(
         &sql,
         params![
             series_id,
             bucket_ts,
             u64_to_i64(update.count),
-            update.sum,
-            update.min,
-            update.p50,
-            update.p95,
-            update.p99,
-            update.max,
+            sanitize_f64(update.sum),
+            sanitize_f64(update.min),
+            sanitize_f64(update.p50),
+            sanitize_f64(update.p95),
+            sanitize_f64(update.p99),
+            sanitize_f64(update.max),
             sketch
         ],
     )?;
     Ok(())
 }
 
+/// Replaces non-finite floats (`NaN`, `Inf`) with `0.0` before `STRICT` SQLite writes.
+#[inline]
+pub(crate) fn sanitize_f64(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Maps non-finite optional floats to `None` before SQLite writes.
+#[inline]
+pub(crate) fn sanitize_opt_f64(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite())
+}
+
 #[cfg(unix)]
 fn default_free_space(path: &Path) -> Option<u64> {
-    use std::process::Command;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
 
     if path.as_os_str().is_empty() {
         return None;
@@ -359,21 +411,19 @@ fn default_free_space(path: &Path) -> Option<u64> {
             break;
         }
     }
-    let output = Command::new("df").arg("-Pk").arg(probe).output().ok()?;
-    if !output.status.success() {
+    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: `c_path` is NUL-terminated and `st` provides writable aligned storage.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), st.as_mut_ptr()) };
+    if rc != 0 {
         return None;
     }
-    let stdout = std::str::from_utf8(&output.stdout).ok()?;
-    let last_line = stdout.lines().rev().find(|line| !line.trim().is_empty())?;
-    let cols: Vec<&str> = last_line.split_whitespace().collect();
-    let avail_kib = if cols.len() >= 6 && cols[1].parse::<u64>().is_ok() {
-        cols[3].parse::<u64>().ok()?
-    } else if cols.len() >= 5 && cols[0].parse::<u64>().is_ok() {
-        cols[2].parse::<u64>().ok()?
-    } else {
-        return None;
-    };
-    avail_kib.checked_mul(1024)
+    // SAFETY: `libc::statvfs` initialized `st` when returning zero.
+    let st = unsafe { st.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let block_size = if st.f_frsize != 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+    #[allow(clippy::unnecessary_cast)]
+    Some((st.f_bavail as u64).saturating_mul(block_size))
 }
 
 #[cfg(not(unix))]

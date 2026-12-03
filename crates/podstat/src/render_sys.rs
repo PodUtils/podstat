@@ -12,7 +12,12 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 /// Render the `podstat --cpu` view.
-pub fn render_cpu_view_text(frame: &TelemetryFrame, rollups: &[MetricRollupRow], canaries: &[CanarySummary]) -> String {
+pub fn render_cpu_view_text(
+    frame: &TelemetryFrame,
+    period: RollupPeriod,
+    rollups: &[MetricRollupRow],
+    canaries: &[CanarySummary],
+) -> String {
     let mut out = String::new();
     out.push_str("CPU, Steal, Scheduling Delay, and PSI\n");
     if let Some(cpu) = &frame.cpu {
@@ -62,7 +67,7 @@ pub fn render_cpu_view_text(frame: &TelemetryFrame, rollups: &[MetricRollupRow],
 
     if !rollups.is_empty() {
         out.push('\n');
-        out.push_str(&render_metric_rollups_text(RollupPeriod::FiveMin, rollups));
+        out.push_str(&render_metric_rollups_text(period, rollups));
     }
 
     if !canaries.is_empty() {
@@ -84,7 +89,12 @@ pub fn render_cpu_view_text(frame: &TelemetryFrame, rollups: &[MetricRollupRow],
 }
 
 /// Render the `podstat --io` view.
-pub fn render_io_view_text(frame: &TelemetryFrame, rollups: &[MetricRollupRow], canaries: &[CanarySummary]) -> String {
+pub fn render_io_view_text(
+    frame: &TelemetryFrame,
+    period: RollupPeriod,
+    rollups: &[MetricRollupRow],
+    canaries: &[CanarySummary],
+) -> String {
     let mut out = String::new();
     out.push_str("Disk I/O\n");
     if frame.disks.is_empty() {
@@ -138,7 +148,7 @@ pub fn render_io_view_text(frame: &TelemetryFrame, rollups: &[MetricRollupRow], 
 
     if !rollups.is_empty() {
         out.push('\n');
-        out.push_str(&render_metric_rollups_text(RollupPeriod::FiveMin, rollups));
+        out.push_str(&render_metric_rollups_text(period, rollups));
     }
 
     let fsync_rows: Vec<&CanarySummary> = canaries.iter().filter(|c| c.fsync_p50_ms.is_some()).collect();
@@ -158,11 +168,15 @@ pub fn render_io_view_text(frame: &TelemetryFrame, rollups: &[MetricRollupRow], 
 }
 
 /// Render the `podstat --mem` view.
-pub fn render_mem_view_text(frame: &TelemetryFrame) -> String {
+pub fn render_mem_view_text(frame: &TelemetryFrame, period: RollupPeriod, rollups: &[MetricRollupRow]) -> String {
     let mut out = String::new();
     out.push_str("Memory, Swap, VMstat, and Zswap\n");
     let Some(mem) = &frame.mem else {
         out.push_str("  memory counters unavailable\n");
+        if !rollups.is_empty() {
+            out.push('\n');
+            out.push_str(&render_metric_rollups_text(period, rollups));
+        }
         return out;
     };
     let used_pct = if mem.total_bytes > 0 { (mem.used_bytes as f64 / mem.total_bytes as f64) * 100.0 } else { 0.0 };
@@ -206,6 +220,10 @@ pub fn render_mem_view_text(frame: &TelemetryFrame) -> String {
             zs.zswpin_delta,
             zs.zswpout_delta,
         );
+    }
+    if !rollups.is_empty() {
+        out.push('\n');
+        out.push_str(&render_metric_rollups_text(period, rollups));
     }
     out
 }

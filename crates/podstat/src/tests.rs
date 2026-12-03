@@ -227,11 +227,12 @@ fn cli_render_openmetrics_complete() {
         "podstat_mount_used_percent{mountpoint=\"/\"} 40.000",
         "podstat_kmsg_events_total{kind=\"soft_lockup\"} 1",
         "podstat_canary_ratio 0.9400",
+        "podstat_active_alerts 0",
         "podstat_degraded 1",
-        "# EOF\n",
     ] {
-        assert!(text.contains(expected), "missing expected OpenMetrics line: {expected}\n{text}");
+        assert!(text.contains(expected), "missing expected Prometheus line: {expected}\n{text}");
     }
+    assert!(!text.contains("# EOF"), "Prometheus 0.0.4 output should not emit # EOF");
     assert_eq!(escape_label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
 }
 
@@ -270,8 +271,10 @@ fn cli_end_to_end_store_query_rendering() {
             tx_packets: 1_000,
             rx_drops: 0,
             tx_drops: 0,
-            rx_bps: 250_000,
-            tx_bps: 125_000,
+            rx_p95_bps: 200_000,
+            tx_p95_bps: 100_000,
+            rx_max_bps: 250_000,
+            tx_max_bps: 125_000,
         })
         .expect("upsert net");
     store
@@ -304,6 +307,7 @@ fn cli_end_to_end_store_query_rendering() {
             severity: AlertSeverity::Warn,
             active: true,
             consecutive_failures: 3,
+            consecutive_ok: 0,
             opened_at_s: Some(ts_s),
             last_change_s: ts_s,
             message: "cpu steal 14.0%".to_string(),
@@ -330,13 +334,13 @@ fn cli_end_to_end_store_query_rendering() {
     let net_view = render_net_view_text(&ifaces, &frame.net, &five_m, &[], &[], &[], &[], Some("eth0"));
     assert!(net_view.contains("Interface summary: eth0"));
 
-    let cpu_view = render_cpu_view_text(&frame, &metrics, &[]);
+    let cpu_view = render_cpu_view_text(&frame, RollupPeriod::FiveMin, &metrics, &[]);
     assert!(cpu_view.contains("cpu.steal"));
 
-    let io_view = render_io_view_text(&frame, &[], &[]);
+    let io_view = render_io_view_text(&frame, RollupPeriod::FiveMin, &[], &[]);
     assert!(io_view.contains("vda"));
 
-    let mem_view = render_mem_view_text(&frame);
+    let mem_view = render_mem_view_text(&frame, RollupPeriod::FiveMin, &[]);
     assert!(mem_view.contains("vmstat"));
 
     let health_view = render_health_view_text(&frame, &kcounts, &klast, &kevents, &alerts);
@@ -365,7 +369,7 @@ fn cli_daemon_once_end_to_end() {
 
     let args = DaemonArgs {
         config: Some(cfg_path),
-        interval: 10,
+        interval: None,
         once: true,
         textfile: Some(prom_path.clone()),
         control_socket: None,
@@ -390,7 +394,8 @@ fn cli_daemon_once_end_to_end() {
 
     let prom_raw = std::fs::read_to_string(&prom_path).expect("read textfile");
     assert!(prom_raw.contains("podstat_up 1"));
-    assert!(prom_raw.contains("# EOF\n"));
+    assert!(prom_raw.contains("podstat_active_alerts"));
+    assert!(!prom_raw.contains("# EOF"));
 
     let _ = std::fs::remove_dir_all(&temp);
 }

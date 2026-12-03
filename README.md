@@ -53,8 +53,9 @@ pluggable crates and versioned schemas:
 
 ## Status
 
-Active implementation (`T-001` to `T-007`). See `TODO/PROGRESS.md` for
-the current state and work order.
+`v0.1.0-beta.1`: all initial milestones (`T-001` to `T-007`, `GitHub #1`
+to `GitHub #3`) are implemented and verified. See `TODO/PROGRESS.md` and
+`docs/releases/v0.1.0-beta.1.md`.
 
 ## Relationship to PodUtils
 

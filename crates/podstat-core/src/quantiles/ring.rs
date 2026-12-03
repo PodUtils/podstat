@@ -5,7 +5,7 @@ use super::{DdSketch, QuantileSummary};
 
 const RING_CAP: usize = 32;
 
-/// Zero-allocation fixed ring buffer for exact quantiles in active 5-minute buckets.
+/// Fixed inline ring buffer with automatic `DdSketch` spillover past 32 samples.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmallRing {
     values: [f32; RING_CAP],
@@ -14,6 +14,7 @@ pub struct SmallRing {
     sum: f64,
     min: f64,
     max: f64,
+    overflow: Option<DdSketch>,
 }
 
 impl Default for SmallRing {
@@ -25,7 +26,15 @@ impl Default for SmallRing {
 impl SmallRing {
     /// Creates an empty ring buffer.
     pub fn new() -> Self {
-        Self { values: [0.0; RING_CAP], len: 0, count: 0, sum: 0.0, min: f64::INFINITY, max: f64::NEG_INFINITY }
+        Self {
+            values: [0.0; RING_CAP],
+            len: 0,
+            count: 0,
+            sum: 0.0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            overflow: None,
+        }
     }
 
     /// Pushes one finite sample into the ring. Ignores non-finite values.
@@ -33,11 +42,26 @@ impl SmallRing {
         if !v.is_finite() {
             return;
         }
-        let slot = (self.count as usize) % RING_CAP;
-        self.values[slot] = v as f32;
-        if usize::from(self.len) < RING_CAP {
+        if let Some(sketch) = &mut self.overflow {
+            sketch.add(v);
+        } else if usize::from(self.len) < RING_CAP {
+            let slot = usize::from(self.len);
+            self.values[slot] = v as f32;
             self.len += 1;
+        } else {
+            // Spill inline samples into a bounded sketch without losing exact aggregates.
+            let mut sketch = DdSketch::new();
+            let n = usize::from(self.len);
+            for &prev in &self.values[..n] {
+                sketch.add(f64::from(prev));
+            }
+            sketch.sum = self.sum;
+            sketch.min = self.min;
+            sketch.max = self.max;
+            sketch.add(v);
+            self.overflow = Some(sketch);
         }
+
         self.count = self.count.saturating_add(1);
         self.sum += v;
         if v < self.min {
@@ -53,7 +77,7 @@ impl SmallRing {
         self.count == 0
     }
 
-    /// Returns the number of samples currently retained in the ring slice.
+    /// Returns the number of samples currently retained in the inline ring slice.
     pub fn len(&self) -> usize {
         usize::from(self.len)
     }
@@ -63,10 +87,23 @@ impl SmallRing {
         self.count
     }
 
-    /// Computes exact quantiles over the retained samples.
+    /// Returns the exact sum of all pushed samples.
+    pub fn sum(&self) -> f64 {
+        self.sum
+    }
+
+    /// Computes quantiles over all pushed samples, using `overflow` when spilled.
     pub fn summary(&self) -> QuantileSummary {
         if self.count == 0 {
             return QuantileSummary::default();
+        }
+        if let Some(sketch) = &self.overflow {
+            let mut summary = sketch.summary();
+            summary.count = self.count;
+            summary.mean = self.sum / self.count as f64;
+            summary.min = self.min;
+            summary.max = self.max;
+            return summary;
         }
         let n = usize::from(self.len);
         let mut buf = [0.0_f32; RING_CAP];
@@ -85,14 +122,22 @@ impl SmallRing {
         }
     }
 
-    /// Converts retained samples into a mergeable `DdSketch`.
+    /// Converts all pushed samples into a mergeable `DdSketch`.
     pub fn to_ddsketch(&self) -> DdSketch {
+        if let Some(sketch) = &self.overflow {
+            let mut out = sketch.clone();
+            out.count = self.count;
+            out.sum = self.sum;
+            out.min = self.min;
+            out.max = self.max;
+            return out;
+        }
         let mut sketch = DdSketch::new();
         let n = usize::from(self.len);
         for &v in &self.values[..n] {
             sketch.add(f64::from(v));
         }
-        if self.count == n as u64 && self.count > 0 {
+        if self.count > 0 {
             sketch.sum = self.sum;
             sketch.min = self.min;
             sketch.max = self.max;

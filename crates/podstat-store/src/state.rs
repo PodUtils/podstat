@@ -3,14 +3,29 @@
 
 use crate::error::StoreError;
 use crate::query::collect_rows;
-use crate::rollup::Store;
+use crate::rollup::{Store, sanitize_f64, sanitize_opt_f64};
 use crate::time::{i64_to_u64, u64_to_i64};
 use podstat_schema::bench::CanarySummary;
 use podstat_schema::prober::{AlertSeverity, AlertState};
 use podstat_schema::telemetry::{KmsgEvent, KmsgKind};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Statement, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+const UPSERT_ALERT_SQL: &str = "\
+INSERT INTO alerts (
+    key, severity, active, consecutive_failures, consecutive_ok, opened_at_s,
+    last_change_s, message, external_ref
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+ON CONFLICT(key) DO UPDATE SET
+    severity = excluded.severity,
+    active = excluded.active,
+    consecutive_failures = excluded.consecutive_failures,
+    consecutive_ok = excluded.consecutive_ok,
+    opened_at_s = excluded.opened_at_s,
+    last_change_s = excluded.last_change_s,
+    message = excluded.message,
+    external_ref = excluded.external_ref";
 
 /// Persisted single-row noisy-neighbor canary baseline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -122,7 +137,7 @@ impl Store {
                  ops_per_sec = excluded.ops_per_sec,
                  mem_p50_ns = excluded.mem_p50_ns,
                  fsync_p50_ms = excluded.fsync_p50_ms",
-            params![ts_s, ops, mem_p50_ns, fsync_p50_ms],
+            params![ts_s, sanitize_f64(ops), sanitize_opt_f64(mem_p50_ns), sanitize_opt_f64(fsync_p50_ms)],
         )?;
         Ok(())
     }
@@ -171,13 +186,13 @@ impl Store {
                  degraded = excluded.degraded",
             params![
                 ts_s,
-                summary.ops_per_sec,
-                summary.canary_ratio,
-                summary.cpu_wall_ratio,
+                sanitize_f64(summary.ops_per_sec),
+                sanitize_f64(summary.canary_ratio),
+                sanitize_f64(summary.cpu_wall_ratio),
                 summary.regime,
-                summary.mem_p50_ns,
-                summary.mem_spread,
-                summary.fsync_p50_ms,
+                sanitize_opt_f64(summary.mem_p50_ns),
+                sanitize_opt_f64(summary.mem_spread),
+                sanitize_opt_f64(summary.fsync_p50_ms),
                 i64::from(summary.degraded)
             ],
         )?;
@@ -219,38 +234,32 @@ impl Store {
         if self.writes_paused {
             return Ok(());
         }
-        self.conn.execute(
-            "INSERT INTO alerts (
-                 key, severity, active, consecutive_failures, opened_at_s,
-                 last_change_s, message, external_ref
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(key) DO UPDATE SET
-                 severity = excluded.severity,
-                 active = excluded.active,
-                 consecutive_failures = excluded.consecutive_failures,
-                 opened_at_s = excluded.opened_at_s,
-                 last_change_s = excluded.last_change_s,
-                 message = excluded.message,
-                 external_ref = excluded.external_ref",
-            params![
-                state.key,
-                alert_severity_as_str(state.severity),
-                i64::from(state.active),
-                i64::from(state.consecutive_failures),
-                state.opened_at_s,
-                state.last_change_s,
-                state.message,
-                state.external_ref
-            ],
-        )?;
+        let mut stmt = self.conn.prepare(UPSERT_ALERT_SQL)?;
+        exec_upsert_alert(&mut stmt, state)?;
+        Ok(())
+    }
+
+    /// Upserts multiple persisted alert states inside one SQLite transaction.
+    pub fn save_alerts_batch(&mut self, states: &[&AlertState]) -> Result<(), StoreError> {
+        if self.writes_paused || states.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(UPSERT_ALERT_SQL)?;
+            for state in states {
+                exec_upsert_alert(&mut stmt, state)?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
     /// Returns all persisted alert states ordered by key.
     pub fn query_alerts(&self) -> Result<Vec<AlertState>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT key, severity, active, consecutive_failures, opened_at_s,
-                    last_change_s, message, external_ref
+            "SELECT key, severity, active, consecutive_failures, consecutive_ok,
+                    opened_at_s, last_change_s, message, external_ref
              FROM alerts
              ORDER BY key ASC",
         )?;
@@ -260,10 +269,11 @@ impl Store {
                 severity: row.get(1)?,
                 active: row.get(2)?,
                 consecutive_failures: row.get(3)?,
-                opened_at_s: row.get(4)?,
-                last_change_s: row.get(5)?,
-                message: row.get(6)?,
-                external_ref: row.get(7)?,
+                consecutive_ok: row.get(4)?,
+                opened_at_s: row.get(5)?,
+                last_change_s: row.get(6)?,
+                message: row.get(7)?,
+                external_ref: row.get(8)?,
             })
         })?;
         let mut out = Vec::new();
@@ -274,6 +284,7 @@ impl Store {
                 severity: parse_alert_severity(&raw.severity)?,
                 active: raw.active != 0,
                 consecutive_failures: u32::try_from(raw.consecutive_failures).unwrap_or(0),
+                consecutive_ok: u32::try_from(raw.consecutive_ok).unwrap_or(0),
                 opened_at_s: raw.opened_at_s,
                 last_change_s: raw.last_change_s,
                 message: raw.message,
@@ -282,6 +293,21 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+fn exec_upsert_alert(stmt: &mut Statement<'_>, state: &AlertState) -> Result<(), StoreError> {
+    stmt.execute(params![
+        state.key,
+        alert_severity_as_str(state.severity),
+        i64::from(state.active),
+        i64::from(state.consecutive_failures),
+        i64::from(state.consecutive_ok),
+        state.opened_at_s,
+        state.last_change_s,
+        state.message,
+        state.external_ref
+    ])?;
+    Ok(())
 }
 
 struct RawKmsgRow {
@@ -298,6 +324,7 @@ struct RawAlertRow {
     severity: String,
     active: i64,
     consecutive_failures: i64,
+    consecutive_ok: i64,
     opened_at_s: Option<i64>,
     last_change_s: i64,
     message: String,

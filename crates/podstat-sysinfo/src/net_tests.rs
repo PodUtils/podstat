@@ -55,10 +55,16 @@ fn proc_net_ipv6_route_ra_and_static() {
 #[test]
 fn interface_filter_globs_and_defaults() {
     assert!(!should_include_iface("lo", &[], &[]));
+    assert!(!should_include_iface("veth0", &[], &[]));
+    assert!(!should_include_iface("veth9a1b2c", &[], &[]));
     assert!(should_include_iface("eth0", &[], &[]));
     assert!(should_include_iface("tailscale0", &[], &[]));
     assert!(should_include_iface("wg0", &[], &[]));
     assert!(should_include_iface("br-incus0", &[], &[]));
+
+    let veth_inc = vec!["veth*".to_string()];
+    assert!(should_include_iface("veth9a1b2c", &veth_inc, &[]));
+    assert!(!should_include_iface("veth9a1b2c", &veth_inc, &["veth9*".to_string()]));
 
     let inc = vec!["eth*".to_string(), "tailscale?".to_string()];
     let exc = vec!["eth1".to_string()];

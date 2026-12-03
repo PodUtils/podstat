@@ -272,7 +272,7 @@ fn collect_cpu_info() -> CpuInfo {
             .filter_map(|p| read_trimmed(p))
             .collect();
     let dmi_refs: Vec<&str> = dmi_owned.iter().map(String::as_str).collect();
-    let cgroup_text = fs::read_to_string("/proc/1/cgroup").ok();
+    let cgroup_text = read_trimmed("/proc/1/cgroup").or_else(|| read_trimmed("/proc/self/cgroup"));
     let (virtualization, hypervisor_vendor) = detect_virtualization(
         parsed.has_hypervisor_flag,
         &dmi_refs,
