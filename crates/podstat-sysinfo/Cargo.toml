@@ -1,0 +1,14 @@
+[package]
+name = "podstat-sysinfo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+podstat-core.workspace = true
+podstat-schema.workspace = true
+serde.workspace = true
+serde_json.workspace = true

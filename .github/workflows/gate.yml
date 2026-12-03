@@ -1,0 +1,161 @@
+name: gate
+
+# Continuous verification on push to main, pull requests, schedule, and dispatch.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: 4
+  CARGO_INCREMENTAL: 0
+  ZIG_VERSION: 0.16.0
+  ZIG_SHA256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+  ZIGBUILD_VERSION: 0.23.4
+  DENY_VERSION: "0.20.2"
+  DENY_SHA256: "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f"
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+      - name: Toolchain
+        run: sh scripts/retry.sh rustup toolchain install
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Docs
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --all-features
+      - name: File sizes
+        run: |
+          python3 -I scripts/check-size.py
+          python3 -I scripts/check-size.py --self-test
+      - name: Commit messages
+        run: sh scripts/check-commit-msg.sh
+      - name: Installer check
+        run: python3 -I scripts/install/pins.py check scripts/install/podstat.sh
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: sh scripts/retry.sh rustup toolchain install
+      - name: Workspace tests
+        run: cargo test --locked --workspace --all-features
+
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Toolchain
+        run: sh scripts/retry.sh rustup toolchain install
+      - name: Work record check
+        run: cargo run --locked -q -p podstat-todo -- check
+
+  static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: sh scripts/release-assets.sh tools
+      - name: Static release build
+        run: |
+          set -eu
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            echo 'int main(void){return 0;}' | zig cc -target aarch64-linux-musl -x c - -o /tmp/zig-warm && rm -f /tmp/zig-warm
+          fi
+          cargo zigbuild --locked --release --target "${{ matrix.target }}" -p podstat
+          bin="target/${{ matrix.target }}/release/podstat"
+          sh scripts/check-static.sh "$bin"
+          if sh scripts/check-static.sh /bin/ls 2>/dev/null; then
+            echo "check-static failed to reject dynamic /bin/ls" >&2
+            exit 1
+          fi
+      - name: Version and manpage lint (x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          set -eu
+          bin="target/x86_64-unknown-linux-musl/release/podstat"
+          "$bin" --version
+          "$bin" man --no-pager >/dev/null
+          "$bin" man --roff > /tmp/podstat.1
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mandoc groff
+          mandoc -Tlint -W warning /tmp/podstat.1
+          groff -man -Tascii -ww -z /tmp/podstat.1
+
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        run: |
+          set -eu
+          tmp="${RUNNER_TEMP:-/tmp}"
+          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}/cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          sh scripts/retry.sh curl -qfsSLo "$tmp/deny.tar.gz" "$url"
+          printf '%s  %s\n' "$DENY_SHA256" "$tmp/deny.tar.gz" | sha256sum -c --status -
+          mkdir -p "$tmp/bin"
+          tar -xzf "$tmp/deny.tar.gz" -C "$tmp/bin" --strip-components=1 "cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
+          echo "$tmp/bin" >> "$GITHUB_PATH"
+      - name: Audit Cargo.lock
+        run: cargo deny --locked check advisories licenses bans sources
+
+  all:
+    if: always()
+    needs: [lint, test, record, static, deny]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all jobs
+        run: |
+          set -eu
+          for r in \
+            "${{ needs.lint.result }}" \
+            "${{ needs.test.result }}" \
+            "${{ needs.record.result }}" \
+            "${{ needs.static.result }}" \
+            "${{ needs.deny.result }}"; do
+            if [ "$r" != "success" ]; then
+              echo "gate job did not succeed: $r" >&2
+              exit 1
+            fi
+          done

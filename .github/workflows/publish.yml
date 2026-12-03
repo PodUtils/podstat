@@ -1,0 +1,31 @@
+name: publish
+
+# Dedicated crates.io publish workflow. Disabled while workspace.metadata.podstat.crates-io = false.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-hold:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Enforce crates-io hold
+        run: |
+          python3 -I - <<'PY'
+          import sys, tomllib
+          with open("Cargo.toml", "rb") as f:
+              data = tomllib.load(f)
+          enabled = data.get("workspace", {}).get("metadata", {}).get("podstat", {}).get("crates-io", False)
+          if not enabled:
+              print("crates-io publish is disabled by workspace.metadata.podstat.crates-io = false")
+              sys.exit(0)
+          print("crates-io publish enabled; configure crates-io-auth-action before publishing", file=sys.stderr)
+          sys.exit(1)
+          PY

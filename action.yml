@@ -1,0 +1,65 @@
+name: podstat outside prober
+description: Run podstat outside HTTPS and node reachability probes and evaluate dual-clock heartbeats.
+inputs:
+  config:
+    description: Path to the podstat prober TOML configuration file.
+    required: true
+  state:
+    description: Path to the persisted alert and probe state JSON file.
+    required: true
+  version:
+    description: Release tag of PodUtils/podstat to download when binary is not provided.
+    required: false
+    default: "v0.1.0-beta.1"
+  binary:
+    description: Optional path to a pre-installed podstat binary.
+    required: false
+    default: ""
+  json:
+    description: Emit JSON output on stdout.
+    required: false
+    default: "true"
+outputs:
+  report:
+    description: Path to the JSON probe report file.
+    value: ${{ steps.probe.outputs.report }}
+runs:
+  using: composite
+  steps:
+    - id: probe
+      shell: bash
+      env:
+        PODSTAT_BIN: ${{ inputs.binary }}
+        PODSTAT_VER: ${{ inputs.version }}
+        PODSTAT_CFG: ${{ inputs.config }}
+        PODSTAT_STATE: ${{ inputs.state }}
+        PODSTAT_JSON: ${{ inputs.json }}
+      run: |
+        set -euo pipefail
+        bin="${PODSTAT_BIN}"
+        if [ -z "$bin" ]; then
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) target="x86_64-unknown-linux-musl" ;;
+            aarch64|arm64) target="aarch64-unknown-linux-musl" ;;
+            *) echo "podstat action: unsupported architecture $arch" >&2; exit 64 ;;
+          esac
+          work="${RUNNER_TEMP:-/tmp}/podstat-action"
+          mkdir -p "$work"
+          bin="$work/podstat"
+          url="https://github.com/PodUtils/podstat/releases/download/${PODSTAT_VER}/podstat-${target}"
+          sum_url="${url}.sha256"
+          curl -qfsSL --proto '=https' --proto-redir '=https' -o "$bin" "$url"
+          curl -qfsSL --proto '=https' --proto-redir '=https' -o "${bin}.sha256" "$sum_url"
+          expected=$(awk '{print $1}' "${bin}.sha256")
+          printf '%s  %s\n' "$expected" "$bin" | sha256sum -c --status -
+          chmod 0755 "$bin"
+        fi
+        report="${RUNNER_TEMP:-/tmp}/podstat-report.json"
+        if [ "$PODSTAT_JSON" = "true" ]; then
+          "$bin" run --config "$PODSTAT_CFG" --state "$PODSTAT_STATE" --json | tee "$report"
+        else
+          "$bin" run --config "$PODSTAT_CFG" --state "$PODSTAT_STATE"
+          "$bin" run --config "$PODSTAT_CFG" --state "$PODSTAT_STATE" --json > "$report" || true
+        fi
+        echo "report=$report" >> "$GITHUB_OUTPUT"

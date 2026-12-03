@@ -1,0 +1,23 @@
+[package]
+name = "podstat-probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+pod-core = { workspace = true, features = ["async"] }
+pod-dns.workspace = true
+pod-proxy.workspace = true
+pod-time.workspace = true
+pod-tls.workspace = true
+podstat-core.workspace = true
+podstat-schema.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+pod-testkit.workspace = true

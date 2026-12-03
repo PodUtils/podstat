@@ -27,19 +27,19 @@ entries.
 
 ## Entries
 
-**7 entries: 7 open, 0 partial, 0 blocked, 0 done.**
+**7 entries: 6 open, 0 partial, 0 blocked, 1 done.**
 
 | Priority | open | partial | blocked | done | total |
 | --- | --- | --- | --- | --- | --- |
 | P0 | 0 | 0 | 0 | 0 | 0 |
-| P1 | 2 | 0 | 0 | 0 | 2 |
+| P1 | 1 | 0 | 0 | 1 | 2 |
 | P2 | 5 | 0 | 0 | 0 | 5 |
 | P3 | 0 | 0 | 0 | 0 | 0 |
-| **All** | 7 | 0 | 0 | 0 | 7 |
+| **All** | 6 | 0 | 0 | 1 | 7 |
 
 | ID | Priority | Effort | Milestone | Category | Status | Item |
 | --- | --- | --- | --- | --- | --- | --- |
-| [T-001](bootstrap.md) | P1 | M | M0 | chore | open | Bootstrap podstat workspace, static musl CI, release workflows, manual, lab, and installer |
+| [T-001](bootstrap.md) | P1 | M | M0 | chore | done | Bootstrap podstat workspace, static musl CI, release workflows, manual, lab, and installer |
 | [T-002](prober.md) | P2 | M | M1 | feature | open | Dual-clock node state evaluator for heartbeat silence and stalled progress age (GitHub #1) |
 | [T-003](prober.md) | P2 | L | M2 | feature | open | Outside HTTPS and node prober, heartbeat monitor, and alert sinks for cfb A-X-09 (GitHub #2) |
 | [T-004](telemetry.md) | P1 | M | M3 | feature | open | Pure-Rust Linux telemetry collectors, kernel watchdog, and structured hostinfo (GitHub #3) |

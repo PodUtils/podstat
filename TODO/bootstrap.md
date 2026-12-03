@@ -8,7 +8,7 @@ installer tasks for `podstat`.
 **Milestone:** M0
 **Priority:** P1
 **Effort:** M
-**Status:** open
+**Status:** done
 
 ## Problem
 
@@ -49,3 +49,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 cargo todo check
 ```
+
+## Done
+
+2026-12-03. Created the modular Rust 2024 workspace (`podstat-schema`, `podstat-core`, `podstat-sysinfo`, `podstat-bench`, `podstat-store`, `podstat-probe`, `podstat`, `podstat-todo`), pinned `PodUtils/podcrates` `v0.87.0`, added `pod-manual` checks, `deny.toml`, static musl CI (`gate.yml`, `deny.yml`, `release.yml`, `publish.yml`), `action.yml`, and POSIX installer (`scripts/install/podstat.sh`). Verified `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `cargo test --locked --workspace --all-features`, `cargo todo check`, `cargo deny --locked check`, `scripts/check-size.py`, `mandoc`/`groff` manpage lint, and static `x86_64`/`aarch64` musl release builds (`check-static.sh` passed).

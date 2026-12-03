@@ -1,0 +1,8 @@
+# Pinned PodUtils/podcrates release-index.py and pod-release binary at v0.87.0.
+version = "0.87.0"
+commit = "59a87c93e40e61e7764b585f416639f4a27ff490"
+script_sha256 = "32726ae339de11b25a3903dd794120fe75a4fd894ae030ed3fb9be8a30d264c1"
+
+[sha256]
+x86_64 = "dd52e9a2bb4dbf59679e3a160ca2fd6dcfbe9c075b768245566ff6e4ec494111"
+aarch64 = "594cba69fa2d47c9e88355882174afc3c8c98e479562a11dd7074da959824337"
