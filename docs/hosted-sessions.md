@@ -31,7 +31,7 @@ sh scripts/session-start.sh
   `core.hooksPath .githooks`. In the lead checkout it puts a clean tree on
   `main` (an existing `main` only fast-forwards to `origin/main`), fetches
   and SHA-256-verifies `watch.py`, `watch_test.py`, and `runs.py` from
-  `PodUtils/podcrates` at `v0.86.0` (`22d1a7557c982b8eb5bef5b8c0e030f5ac54f6ef`), runs their self-tests, and
+  `PodUtils/podcrates` at `v0.87.0` (`59a87c93e40e61e7764b585f416639f4a27ff490`), runs their self-tests, and
   starts the two watchers. A tree with local changes stays where it is. A
   worktree keeps its branch and starts no watcher.
 * Flags of `scripts/session-start.sh` (`--help` prints them):
@@ -84,7 +84,7 @@ and `docs/decisions.md`.
 `watch.py` (issues, pull requests, and COORD messages across `PodUtils`,
 plus Actions runs of `podstat`) and `runs.py` (Actions runs of
 `PodUtils/podstat` with failed jobs and steps) come from
-`PodUtils/podcrates` at `v0.86.0` (`22d1a7557c982b8eb5bef5b8c0e030f5ac54f6ef`), verified by SHA-256. Their logs
+`PodUtils/podcrates` at `v0.87.0` (`59a87c93e40e61e7764b585f416639f4a27ff490`), verified by SHA-256. Their logs
 are `.work/watch.log` and `.work/runs.log`.
 
 * Read the logs after each push, each dispatch, and between steps:

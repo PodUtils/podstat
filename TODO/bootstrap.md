@@ -12,33 +12,34 @@ installer tasks for `podstat`.
 
 ## Problem
 
-`podstat` has no Cargo workspace, no `podstat-todo` CLI wrapper, no
-static musl CI workflow, no `cargo deny` check, no release and dedicated
-publish workflow (`crates-io = false`), no `pod-manual` command model, no
-`pod-lab` profile checks, and no POSIX installer from
+`podstat` needs a modular Cargo workspace, a `podstat-todo` CLI wrapper,
+a static musl CI workflow, `cargo deny` checks, release and dedicated
+publish workflows (`crates-io = false`), a `pod-manual` command model,
+`pod-lab` profile checks, and a POSIX installer built on
 `PodUtils/podcrates`.
 
 ## Premise
 
 * Read: `AGENTS.md`, `docs/decisions.md`, and `PodUtils/podcrates` at
-  `v0.86.0` (`22d1a7557c982b8eb5bef5b8c0e030f5ac54f6ef`).
+  `v0.87.0` (`59a87c93e40e61e7764b585f416639f4a27ff490`).
 * `PodUtils/podcrates` provides `pod-todo`, `pod-core`, `pod-manual`,
-  `pod-lab`, `pod-release`, `PodUtils/podcrates:scripts/check-static.sh`,
-  `PodUtils/podcrates:scripts/check-workflows.py`, and the POSIX
-  installer core.
+  `pod-lab`, `pod-release`, `pod-unit`, `pod-control`, `pod-hostprobe`,
+  `PodUtils/podcrates:scripts/check-static.sh`, and the POSIX installer
+  core.
 * Not measured: binary size and musl cross-build duration.
 
 ## Approach
 
-Create the Rust workspace (edition 2024, `rust-toolchain.toml`,
-`rustfmt.toml`, `deny.toml`) with `podstat-todo` calling `pod_todo::main`
-and a skeleton `podstat` binary crate wired to `pod-manual` and
-`pod-core`. Pin `PodUtils/podcrates` dependencies by git tag `v0.86.0` (or
-latest tag). Add CI workflows for fmt, clippy, tests, static musl check,
-`cargo deny`, workflow lint, release (`SHA256SUMS`,
-`SHA256SUMS.sigstore.json`, `release-index.json`,
-`ghcr.io/podutils/podstat`, POSIX installer), and dedicated publish
-workflow with `crates-io = false`.
+Create a modular, pluggable Rust workspace (edition 2024,
+rust-toolchain.toml, rustfmt.toml, deny.toml) with member crates
+podstat-todo, podstat-schema, podstat-core, podstat-sysinfo,
+podstat-bench, podstat-store, podstat-probe, and podstat. Pin all
+`PodUtils/podcrates` dependencies to git tag `v0.87.0`. Wire `podstat`
+to `pod-manual` and `pod-core`. Add CI workflows for fmt, clippy, tests,
+file-size checks, static musl checks (`x86_64` and `aarch64`),
+`cargo deny`, release (`SHA256SUMS`, `SHA256SUMS.sigstore.json`,
+`release-index.json`, `ghcr.io/podutils/podstat`, POSIX installer), and
+dedicated publish with `crates-io = false`.
 
 ## Prove
 

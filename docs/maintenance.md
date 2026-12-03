@@ -61,7 +61,7 @@ and host, the watchers, and the worker role table.
    and `TODO/github.txt`) in one commit. Run `pod-todo check` before
    pushing.
 4. `.github/workflows/issue-sync.yml` runs the shared sync of
-   `PodUtils/podcrates` at `v0.86.0` on push to `main`, on schedule, and by
+   `PodUtils/podcrates` at `v0.87.0` on push to `main`, on schedule, and by
    `workflow_dispatch` (`dry_run: true` previews changes).
 5. Never edit the `<!-- pod-todo:state -->` block by hand and never write
    issue status in comments: update `TODO/` and let the sync update GitHub.

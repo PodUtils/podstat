@@ -8,3 +8,4 @@ the rules.
 | --- | --- | --- | --- | --- |
 | #1 | report | airhand 11: dual-clock heartbeat silence and progress stall model | open | T-002 |
 | #2 | tracker | cfb asks: A-X-09 outside prober and heartbeat (from podcrates#35) | open | T-002, T-003 |
+| #3 | report | low-footprint host telemetry daemon and vnstat replacement | open | T-004, T-005, T-006, T-007 |

@@ -34,6 +34,7 @@ superseded rulings. `AGENTS.md` holds the short session rules.
 | 2026-12-01 | Record archive | Keep all done entries in `TODO/` until `pod-todo` provides `todo archive` (`PodUtils/podcrates@T-1696`), which moves done entries into an archive still checked by `pod-todo`. |
 | 2026-11-09 | New projects (`PodUtils/podcrates#35` Q-A1) | Outside prober and heartbeat (`A-X-09`) gets its own repository in `PodUtils`. `PodUtils/podcrates` supplies shared crates. |
 | 2026-11-12 | Renames | `PodUtils/podwatch` is renamed to `PodUtils/podstat` (the crate name `podwatch` belongs to a third party). The CLI verb is `podstat run`. |
+| 2026-12-03 | Host telemetry scope and modular design | `podstat` expands to include a single-binary, low-footprint host telemetry daemon and CLI (`GitHub #3`, replacing `vnstat` and `sysstat`/`sar` with CPU/steal/PSI, noisy-neighbor canary, disk/kmsg watchdog, and structured hostinfo) alongside the dual-clock outside prober (`GitHub #1`, `GitHub #2`). Crates and versioned schemas stay modular and pluggable so future fleet hub and web-UI addons can connect without refactoring core collectors or storage. |
 
 ## Calls made without a ruling
 
@@ -41,6 +42,8 @@ superseded rulings. `AGENTS.md` holds the short session rules.
 | --- | --- | --- |
 | 2026-12-01 | C1 | Pin `PodUtils/podcrates` watchers and issue sync at `v0.86.0` (`22d1a7557c982b8eb5bef5b8c0e030f5ac54f6ef`). |
 | 2026-12-01 | C2 | Start the work record at `T-001` with milestones `M0` to `M3` (`TODO/ROADMAP.md`). |
+| 2026-12-03 | C3 | Advance `PodUtils/podcrates` pin to `v0.87.0` (`59a87c93e40e61e7764b585f416639f4a27ff490`), adopt `COORD-161` test-machine scripts at `5def3ef529ddb969b051db96fba1a9540f7fba79`, and extend milestones to `M4` for host telemetry and release QA (`T-004` to `T-007`). |
+| 2026-12-03 | C4 | Implement host census in an internal reusable crate `podstat-sysinfo` while `PodUtils/podcrates#275` (`pod-sysinfo`) remains open, and offer it to `podcrates` via COORD. |
 
 ## Superseded
 
