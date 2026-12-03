@@ -31,7 +31,7 @@ LAYER = "application/vnd.oci.image.layer.v1.tar+zstd"
 CONFIG = "application/vnd.oci.image.config.v1+json"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 INDEX = "application/vnd.oci.image.index.v1+json"
-SOURCE = "https://github.com/PodUtils/podrunner"
+SOURCE = "https://github.com/PodUtils/podstat"
 ARCH = {"x86_64": "amd64", "aarch64": "arm64"}
 
 

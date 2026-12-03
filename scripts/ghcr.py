@@ -170,7 +170,7 @@ def binary(name: str, tag: str, revision: str, files: list[tuple[str, pathlib.Pa
         cfg = {"architecture": oci.ARCH[arch], "os": "linux",
                "config": {"Entrypoint": [f"/usr/local/bin/{name}"], "Labels": lab},
                "rootfs": {"type": "layers", "diff_ids": [sha(tar)]},
-               "history": [{"created_by": f"podrunner release: {f.name} at /usr/local/bin/{name}"}]}
+               "history": [{"created_by": f"podstat release: {f.name} at /usr/local/bin/{name}"}]}
         man = {"schemaVersion": 2, "mediaType": oci.MANIFEST,
                "config": {"mediaType": oci.CONFIG, **put(out, oci.canon(cfg))},
                "layers": [{"mediaType": GZIP_LAYER, **put(out, gz)}], "annotations": lab}
