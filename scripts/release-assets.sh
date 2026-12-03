@@ -90,31 +90,42 @@ case "$cmd" in
         dist=$2
         dist=$(cd "$dist" && pwd)
         tools=$(podcrates_tools)
-        commit=$(git -C "$root" rev-parse HEAD)
-        date=$(git -C "$root" log -1 --format=%cI HEAD)
-        python3 -I "$tools/release-index.py" \
-            --project podstat \
-            --repo "${GITHUB_REPOSITORY:-PodUtils/podstat}" \
-            --workflow "$workflow" \
-            --tag "v$version" \
-            --commit "$commit" \
-            --date "$date" \
-            --dir "$dist" \
-            --out "$dist/release-index.json"
+        (
+            cd "$dist"
+            set --
+            for f in *; do
+                case "$f" in *.sha256 | SHA256SUMS | SHA256SUMS.sigstore.json | release-index.json) continue ;; esac
+                [ -f "$f" ] && set -- "$@" "$f"
+            done
+            [ $# -gt 0 ] || die "$dist holds no asset"
+            commit=$(git -C "$root" rev-parse HEAD)
+            date=$(git -C "$root" log -1 --format=%ct HEAD)
+            python3 -I "$tools/release-index.py" \
+                --project "${GITHUB_REPOSITORY:-PodUtils/podstat}" \
+                --version "v$version" \
+                --dir . \
+                --date "$date" \
+                --commit "$commit" \
+                --workflow "$workflow" \
+                --out release-index.json "$@"
+        )
+        echo "release-index.json: v$version, $(grep -c '"sha256"' "$dist/release-index.json") files"
         ;;
     sums)
         dist=$1
         dist=$(cd "$dist" && pwd)
         (
             cd "$dist"
-            rm -f SHA256SUMS
-            for f in $(LC_ALL=C ls -1); do
-                case "$f" in
-                    *.sha256 | SHA256SUMS | SHA256SUMS.sigstore.json) continue ;;
-                esac
-                [ -f "$f" ] || continue
-                sha256sum "$f"
-            done > SHA256SUMS
+            rm -f SHA256SUMS SHA256SUMS.sigstore.json
+            set --
+            for f in *; do
+                case "$f" in *.sha256) continue ;; esac
+                [ -f "$f" ] && set -- "$@" "$f"
+            done
+            [ $# -gt 0 ] || die "$dist holds no asset"
+            sha256sum -- "$@" > SHA256SUMS.part
+            mv -f SHA256SUMS.part SHA256SUMS
+            sha256sum -c --quiet SHA256SUMS
         )
         ;;
     check)
@@ -130,6 +141,7 @@ case "$cmd" in
             --repo "${GITHUB_REPOSITORY:-PodUtils/podstat}" \
             --workflow "$workflow" \
             --tag "$tag" \
+            --all \
             "$dist"
         ;;
     *)
